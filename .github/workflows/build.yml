@@ -49,7 +49,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/ffmpeg-windows
-          key: ffmpeg-windows-${{ env.FFMPEG_TAG }}-v26-mp3lame-vorbis-${{ hashFiles('.github/workflows/build.yml') }}
+          key: ffmpeg-windows-${{ env.FFMPEG_TAG }}-v28-hwaccel-mp3lame-vorbis-${{ hashFiles('.github/workflows/build.yml', 'workflows/build.yml') }}
 
       - name: 🎬 Kompilasi libdav1d statis (cross ke Windows)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -156,8 +156,8 @@ jobs:
             --enable-swscale \
             --enable-pthreads \
             --disable-w32threads \
-            --disable-dxva2 \
-            --disable-d3d11va \
+            --enable-dxva2 \
+            --enable-d3d11va \
             --disable-d3d12va \
             --disable-mediafoundation \
             --enable-libdav1d \
@@ -209,6 +209,15 @@ jobs:
               "-C", "link-arg=-lvorbisenc",
               "-C", "link-arg=-lvorbis",
               "-C", "link-arg=-logg",
+              "-C", "link-arg=-ld3d11",
+              "-C", "link-arg=-ldxgi",
+              "-C", "link-arg=-ld3d9",
+              "-C", "link-arg=-ldxva2",
+              "-C", "link-arg=-luuid",
+              "-C", "link-arg=-lgdi32",
+              "-C", "link-arg=-lole32",
+              "-C", "link-arg=-loleaut32",
+              "-C", "link-arg=-luser32",
               "-C", "link-arg=-lmingwex",
               "-C", "link-arg=-lmsvcrt",
               "-C", "link-arg=-lkernel32",
