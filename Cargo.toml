@@ -1,6 +1,6 @@
 [package]
 name = "media_engine"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 
 [dependencies]
@@ -12,6 +12,11 @@ ringbuf = "0.5.3"
 rustfft = "6.4.1"
 rayon = "1.12"
 
+# Catatan HW Accel:
+# Binding `AVHWDeviceContext` (D3D11VA / DXVA2 di Windows, VAAPI / VideoToolbox /
+# VDPAU di Unix) sudah otomatis ter-expose lewat `ffmpeg_next::ffi` (`libavutil/hwcontext.h`
+# + `libavcodec` dari fitur "codec"). Link library Direct3D/DXVA2 untuk static build
+# Windows dikonfigurasi di workflows/build.yml.
 [target.'cfg(not(windows))'.dependencies]
 ffmpeg-sys-next = { version = "=9.0.1", default-features = false }
 ffmpeg-next = { version = "9.0.0", default-features = false, features = [
