@@ -69,10 +69,121 @@ fn rational_to_f64(r: ffmpeg_next::Rational) -> f64 {
     }
 }
 
-/// Buka dekoder video dengan multi-threading aktif (FF_THREAD_FRAME | FF_THREAD_SLICE).
-/// Krusial buat codec berat seperti VP9/AV1/HEVC: default ffmpeg-next memakai
-/// thread_count = 1 (single-thread), yang bikin decode VP9 1080p/4K keteteran
-/// (tersendat) dan catch-up setelah seek ke keyframe jauh memakan waktu ratusan ms.
+/// Hitung durasi media yang aman untuk semua kontainer (MP4/MKV/WebM/MP3/dll).
+/// Pada MKV/WebM 60fps, `stream.duration()` sering bernilai `AV_NOPTS_VALUE` (< 0),
+/// sehingga wajib fallback ke `input.duration()` (satuan AV_TIME_BASE / mikrodetik).
+fn resolve_duration_secs(
+    input: &ffmpeg_next::format::context::Input,
+    stream_dur: i64,
+    tb_f64: f64,
+) -> f64 {
+    let s_dur = if stream_dur > 0 && tb_f64 > 0.0 {
+        stream_dur as f64 * tb_f64
+    } else {
+        0.0
+    };
+    let c_dur = if input.duration() > 0 {
+        input.duration() as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
+    if s_dur > 0.0 && c_dur > 0.0 {
+        s_dur.max(c_dur)
+    } else if s_dur > 0.0 {
+        s_dur
+    } else {
+        c_dur
+    }
+}
+
+/// Matikan pembacaan stream selain `keep_stream_idx` pada level demuxer FFmpeg
+/// (`AVDISCARD_ALL`). Sangat krusial karena `PlayerEngine` memakai 2 handle file
+/// terpisah (video & audio): tanpa ini, thread audio ikut membaca seluruh payload
+/// paket video 60fps bergiga-giga byte dari disk secara percuma!
+fn discard_other_streams(
+    input_ctx: &mut ffmpeg_next::format::context::Input,
+    keep_stream_idx: usize,
+) {
+    unsafe {
+        let fmt_ptr = input_ctx.as_mut_ptr();
+        if fmt_ptr.is_null() {
+            return;
+        }
+        let nb = (*fmt_ptr).nb_streams as usize;
+        let streams_ptr = (*fmt_ptr).streams;
+        if !streams_ptr.is_null() {
+            for i in 0..nb {
+                let st = *streams_ptr.add(i);
+                if !st.is_null() && i != keep_stream_idx {
+                    (*st).discard = ffmpeg_next::ffi::AVDiscard::AVDISCARD_ALL;
+                }
+            }
+        }
+    }
+}
+
+enum ReadPacketResult {
+    Packet(ffmpeg_next::Packet),
+    Eof,
+    Aborted,
+}
+
+/// Baca paket berikutnya untuk `target_stream_idx` secara aman.
+/// Menggantikan iterator `input_ctx.packets()` bawaan `ffmpeg-next` yang berisiko
+/// infinite-loop (100% CPU hang, menghentikan audio selamanya) jika `av_read_frame`
+/// mengembalikan error I/O / cluster korup selain `AVERROR_EOF` di dekat akhir file.
+fn read_next_stream_packet(
+    input_ctx: &mut ffmpeg_next::format::context::Input,
+    target_stream_idx: usize,
+    stop: &AtomicBool,
+    seek_seq: &AtomicU64,
+    expected_seq: u64,
+) -> ReadPacketResult {
+    let mut consecutive_errors = 0u32;
+    loop {
+        if stop.load(Ordering::Relaxed) || seek_seq.load(Ordering::SeqCst) != expected_seq {
+            return ReadPacketResult::Aborted;
+        }
+        let mut pkt = ffmpeg_next::Packet::empty();
+        match pkt.read(input_ctx) {
+            Ok(()) => {
+                consecutive_errors = 0;
+                if pkt.stream() == target_stream_idx {
+                    return ReadPacketResult::Packet(pkt);
+                }
+            }
+            Err(ffmpeg_next::Error::Eof) => return ReadPacketResult::Eof,
+            Err(_) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 64 {
+                    return ReadPacketResult::Eof;
+                }
+            }
+        }
+    }
+}
+
+/// Naikkan prioritas thread decode audio sedikit di atas thread decode video
+/// agar saat CPU penuh mendecode video 60fps (software fallback), thread audio
+/// tidak pernah kelaparan jadwal OS dan ring buffer audio tetap penuh sampai EOF.
+#[cfg(windows)]
+fn boost_audio_thread_priority() {
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn boost_audio_thread_priority() {}
+
+/// Buka dekoder video software dengan multi-threading aktif (FF_THREAD_FRAME | FF_THREAD_SLICE).
+/// Sisakan minimal 1 core logis untuk thread audio + UI agar decode video 60fps tidak
+/// membuat thread audio kelaparan CPU.
 fn open_multithreaded_video_decoder(
     params: ffmpeg_next::codec::Parameters,
 ) -> Result<ffmpeg_next::decoder::Video, ffmpeg_next::Error> {
@@ -80,7 +191,7 @@ fn open_multithreaded_video_decoder(
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let threads = cores.clamp(2, 16);
+    let threads = cores.saturating_sub(1).clamp(2, 12);
     ctx.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
         count: threads,
@@ -92,6 +203,688 @@ fn open_multithreaded_video_decoder(
         (*ctx.as_mut_ptr()).flags2 |= ffmpeg_next::ffi::AV_CODEC_FLAG2_FAST;
     }
     ctx.decoder().video()
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// BAGIAN 0.5: HARDWARE ACCELERATION (D3D11VA / DXVA2 / VAAPI / VideoToolbox)
+// & MULTI-THREADED RGB SCALER
+// ════════════════════════════════════════════════════════════════════════
+
+/// Konstanta ABI FFmpeg `AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX` (`libavcodec/codec.h`).
+const HW_CONFIG_METHOD_HW_DEVICE_CTX: std::os::raw::c_int = 0x01;
+
+fn hw_type_to_name(hw_type: ffmpeg_next::ffi::AVHWDeviceType) -> String {
+    unsafe {
+        let p = ffmpeg_next::ffi::av_hwdevice_get_type_name(hw_type);
+        if p.is_null() {
+            "unknown".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Daftar seluruh backend HW acceleration yang dikompilasi di build FFmpeg ini
+/// (mis. `["d3d11va", "dxva2"]` di Windows).
+#[pyfunction]
+fn list_hw_accels() -> PyResult<Vec<String>> {
+    init_ffmpeg()?;
+    let mut out = Vec::new();
+    unsafe {
+        let mut cur = ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+        loop {
+            cur = ffmpeg_next::ffi::av_hwdevice_iterate_types(cur);
+            if cur == ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+                break;
+            }
+            out.push(hw_type_to_name(cur));
+        }
+    }
+    Ok(out)
+}
+
+/// Uji inisialisasi nyata `av_hwdevice_ctx_create` dan kembalikan daftar backend GPU
+/// yang benar-benar aktif & didukung oleh driver pada mesin user saat ini.
+#[pyfunction]
+fn probe_hw_accels() -> PyResult<Vec<String>> {
+    init_ffmpeg()?;
+    let mut working = Vec::new();
+    unsafe {
+        let mut cur = ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+        loop {
+            cur = ffmpeg_next::ffi::av_hwdevice_iterate_types(cur);
+            if cur == ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+                break;
+            }
+            let mut dev_ctx: *mut ffmpeg_next::ffi::AVBufferRef = std::ptr::null_mut();
+            let ret = ffmpeg_next::ffi::av_hwdevice_ctx_create(
+                &mut dev_ctx,
+                cur,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            );
+            if ret >= 0 && !dev_ctx.is_null() {
+                working.push(hw_type_to_name(cur));
+                ffmpeg_next::ffi::av_buffer_unref(&mut dev_ctx);
+            }
+        }
+    }
+    Ok(working)
+}
+
+fn default_hw_candidates() -> &'static [(ffmpeg_next::ffi::AVHWDeviceType, &'static str)] {
+    #[cfg(windows)]
+    {
+        &[
+            (ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA, "d3d11va"),
+            (ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DXVA2, "dxva2"),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &[
+            (ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX, "videotoolbox"),
+            (ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI, "vaapi"),
+            (ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VDPAU, "vdpau"),
+        ]
+    }
+}
+
+unsafe fn codec_supports_hw_type(
+    codec_ptr: *const ffmpeg_next::ffi::AVCodec,
+    hw_type: ffmpeg_next::ffi::AVHWDeviceType,
+) -> Option<ffmpeg_next::ffi::AVPixelFormat> {
+    if codec_ptr.is_null() {
+        return None;
+    }
+    let mut i: std::os::raw::c_int = 0;
+    loop {
+        let cfg = ffmpeg_next::ffi::avcodec_get_hw_config(codec_ptr, i);
+        if cfg.is_null() {
+            return None;
+        }
+        if ((*cfg).methods & HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 && (*cfg).device_type == hw_type {
+            return Some((*cfg).pix_fmt);
+        }
+        i += 1;
+    }
+}
+
+/// Cari decoder FFmpeg untuk `codec_id` yang memiliki konfigurasi hardware `hw_type`.
+/// Penting untuk AV1: saat `--enable-libdav1d` aktif, decoder default `AV_CODEC_ID_AV1`
+/// adalah `libdav1d` (murni CPU, tanpa `hw_config`), sedangkan decoder native `av1`
+/// milik FFmpeg mendukung penuh `av1_d3d11va` / `av1_dxva2` / `av1_vaapi`. Fungsi ini
+/// mengecek decoder default dulu, lalu menelusuri `av_codec_iterate` agar AV1 ikut
+/// menikmati akselerasi GPU!
+fn find_hw_decoder_for_codec(
+    codec_id: ffmpeg_next::codec::Id,
+    hw_type: ffmpeg_next::ffi::AVHWDeviceType,
+) -> Option<(ffmpeg_next::Codec, ffmpeg_next::ffi::AVPixelFormat)> {
+    let ffi_id: ffmpeg_next::ffi::AVCodecID = codec_id.into();
+    unsafe {
+        let def_ptr = ffmpeg_next::ffi::avcodec_find_decoder(ffi_id);
+        if let Some(pix_fmt) = codec_supports_hw_type(def_ptr, hw_type) {
+            if let Some(wrapped) = ffmpeg_next::codec::decoder::find(codec_id) {
+                return Some((wrapped, pix_fmt));
+            }
+        }
+
+        let mut iter_state: *mut std::ffi::c_void = std::ptr::null_mut();
+        loop {
+            let c = ffmpeg_next::ffi::av_codec_iterate(&mut iter_state);
+            if c.is_null() {
+                break;
+            }
+            if ffmpeg_next::ffi::av_codec_is_decoder(c) != 0 && (*c).id == ffi_id {
+                if let Some(pix_fmt) = codec_supports_hw_type(c, hw_type) {
+                    if !(*c).name.is_null() {
+                        if let Ok(name) = std::ffi::CStr::from_ptr((*c).name).to_str() {
+                            if let Some(wrapped) = ffmpeg_next::codec::decoder::find_by_name(name) {
+                                return Some((wrapped, pix_fmt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Callback `get_format` FFmpeg untuk memilih pixel format permukaan GPU (mis. `AV_PIX_FMT_D3D11`).
+/// Nilai target `AVPixelFormat` disimpan langsung sebagai integer di `ctx->opaque` (tanpa alokasi heap).
+/// Jika profil video tidak didukung silicon GPU (mis. H.264 10-bit / 4:4:4), otomatis fallback
+/// ke pixel format software pertama di `pix_fmts`.
+unsafe extern "C" fn hw_get_format(
+    ctx: *mut ffmpeg_next::ffi::AVCodecContext,
+    pix_fmts: *const ffmpeg_next::ffi::AVPixelFormat,
+) -> ffmpeg_next::ffi::AVPixelFormat {
+    if ctx.is_null() || pix_fmts.is_null() {
+        return ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_NONE;
+    }
+    let wanted_i32 = (*ctx).opaque as isize as i32;
+    let mut p = pix_fmts;
+    while *p != ffmpeg_next::ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+        if (*p as i32) == wanted_i32 {
+            return *p;
+        }
+        p = p.add(1);
+    }
+    *pix_fmts
+}
+
+fn try_open_hw_video_decoder(
+    params: &ffmpeg_next::codec::Parameters,
+    hw_type: ffmpeg_next::ffi::AVHWDeviceType,
+) -> Result<(ffmpeg_next::decoder::Video, ffmpeg_next::ffi::AVPixelFormat), ffmpeg_next::Error> {
+    let (codec, hw_pix_fmt) =
+        find_hw_decoder_for_codec(params.id(), hw_type).ok_or(ffmpeg_next::Error::DecoderNotFound)?;
+
+    unsafe {
+        let mut hw_device_ctx: *mut ffmpeg_next::ffi::AVBufferRef = std::ptr::null_mut();
+        let err = ffmpeg_next::ffi::av_hwdevice_ctx_create(
+            &mut hw_device_ctx,
+            hw_type,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        );
+        if err < 0 || hw_device_ctx.is_null() {
+            return Err(ffmpeg_next::Error::from(if err < 0 { err } else { -1 }));
+        }
+
+        let mut ctx = ffmpeg_next::codec::context::Context::new_with_codec(codec);
+        let par_ret = ffmpeg_next::ffi::avcodec_parameters_to_context(
+            ctx.as_mut_ptr(),
+            params.as_ptr(),
+        );
+        if par_ret < 0 {
+            ffmpeg_next::ffi::av_buffer_unref(&mut hw_device_ctx);
+            return Err(ffmpeg_next::Error::from(par_ret));
+        }
+
+        let ctx_ptr = ctx.as_mut_ptr();
+        (*ctx_ptr).opaque = (hw_pix_fmt as i32 as isize) as *mut std::ffi::c_void;
+        (*ctx_ptr).get_format = Some(hw_get_format);
+        (*ctx_ptr).hw_device_ctx = ffmpeg_next::ffi::av_buffer_ref(hw_device_ctx);
+        // Gunakan thread_count = 1 + extra_hw_frames = 8 untuk HW decode:
+        // mencegah kehabisan DXVA/D3D11 surface pool pada H.264/HEVC 60fps 16-ref
+        // serta menghindari contention lock ID3D11VideoContext antar thread CPU.
+        (*ctx_ptr).thread_count = 1;
+        (*ctx_ptr).extra_hw_frames = 8;
+        ffmpeg_next::ffi::av_buffer_unref(&mut hw_device_ctx);
+
+        if (*ctx_ptr).hw_device_ctx.is_null() {
+            return Err(ffmpeg_next::Error::Bug);
+        }
+
+        let vdec = ctx.decoder().video()?;
+        Ok((vdec, hw_pix_fmt))
+    }
+}
+
+/// Abstraksi terpadu dekoder video (Hardware Accelerated + otomatis fallback ke Multi-threaded Software).
+struct VideoDecodePipeline {
+    decoder: ffmpeg_next::decoder::Video,
+    hw_pix_fmt: Option<ffmpeg_next::ffi::AVPixelFormat>,
+    backend_name: String,
+    saved_params: ffmpeg_next::codec::Parameters,
+    sw_frame: ffmpeg_next::frame::Video,
+    pending_frames: VecDeque<ffmpeg_next::frame::Video>,
+    received_any_frame: bool,
+}
+
+impl VideoDecodePipeline {
+    fn open(
+        params: ffmpeg_next::codec::Parameters,
+        hw_accel: bool,
+        preferred_backend: Option<&str>,
+    ) -> Result<Self, ffmpeg_next::Error> {
+        let pref_norm = preferred_backend
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let disable_hw = !hw_accel
+            || matches!(
+                pref_norm.as_str(),
+                "none" | "off" | "false" | "0" | "sw" | "software" | "cpu"
+            );
+
+        if !disable_hw {
+            if !pref_norm.is_empty() && pref_norm != "auto" {
+                if let Ok(c_name) = std::ffi::CString::new(pref_norm.as_str()) {
+                    let hw_type =
+                        unsafe { ffmpeg_next::ffi::av_hwdevice_find_type_by_name(c_name.as_ptr()) };
+                    if hw_type != ffmpeg_next::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+                        if let Ok((decoder, hw_pix_fmt)) = try_open_hw_video_decoder(&params, hw_type) {
+                            return Ok(VideoDecodePipeline {
+                                decoder,
+                                hw_pix_fmt: Some(hw_pix_fmt),
+                                backend_name: hw_type_to_name(hw_type),
+                                saved_params: params,
+                                sw_frame: ffmpeg_next::frame::Video::empty(),
+                                pending_frames: VecDeque::with_capacity(4),
+                                received_any_frame: false,
+                            });
+                        }
+                    }
+                }
+            } else {
+                for &(hw_type, label) in default_hw_candidates() {
+                    if let Ok((decoder, hw_pix_fmt)) = try_open_hw_video_decoder(&params, hw_type) {
+                        return Ok(VideoDecodePipeline {
+                            decoder,
+                            hw_pix_fmt: Some(hw_pix_fmt),
+                            backend_name: label.to_string(),
+                            saved_params: params,
+                            sw_frame: ffmpeg_next::frame::Video::empty(),
+                            pending_frames: VecDeque::with_capacity(4),
+                            received_any_frame: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        let decoder = open_multithreaded_video_decoder(params.clone())?;
+        Ok(VideoDecodePipeline {
+            decoder,
+            hw_pix_fmt: None,
+            backend_name: "software".to_string(),
+            saved_params: params,
+            sw_frame: ffmpeg_next::frame::Video::empty(),
+            pending_frames: VecDeque::with_capacity(4),
+            received_any_frame: false,
+        })
+    }
+
+    #[inline]
+    fn is_hw_active(&self) -> bool {
+        self.hw_pix_fmt.is_some()
+    }
+
+    #[inline]
+    fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    #[inline]
+    fn width(&self) -> u32 {
+        self.decoder.width()
+    }
+
+    #[inline]
+    fn height(&self) -> u32 {
+        self.decoder.height()
+    }
+
+    fn flush(&mut self) {
+        self.pending_frames.clear();
+        self.decoder.flush();
+    }
+
+    fn fallback_to_software(&mut self) -> bool {
+        if let Ok(sw_dec) = open_multithreaded_video_decoder(self.saved_params.clone()) {
+            self.decoder = sw_dec;
+            self.hw_pix_fmt = None;
+            self.backend_name = "software".to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Kirim paket ke decoder dengan penanganan penuh `EAGAIN` (penting untuk D3D11VA/DXVA2)
+    /// serta hot-fallback otomatis ke multi-threaded software (`libdav1d` dll) bila GPU menolak
+    /// profil bitstream pada paket pertama (mis. AV1 pada GPU generasi lama seperti GTX 10xx).
+    fn send_packet(&mut self, packet: &ffmpeg_next::Packet) -> Result<(), ffmpeg_next::Error> {
+        if let Err(send_err) = self.decoder.send_packet(packet) {
+            // 1. Jika antrian output decoder penuh (EAGAIN), kuras ke `pending_frames` lalu kirim ulang.
+            let mut drained_any = false;
+            loop {
+                let mut tmp = ffmpeg_next::frame::Video::empty();
+                if self.decoder.receive_frame(&mut tmp).is_ok() {
+                    drained_any = true;
+                    self.received_any_frame = true;
+                    self.pending_frames.push_back(tmp);
+                } else {
+                    break;
+                }
+            }
+            if drained_any {
+                self.decoder.send_packet(packet)?;
+            } else if !self.received_any_frame && self.hw_pix_fmt.is_some() {
+                // 2. Paket pertama ditolak HW -> hot-swap ke multi-threaded software & kirim ulang!
+                if self.fallback_to_software() {
+                    self.decoder.send_packet(packet)?;
+                } else {
+                    return Err(send_err);
+                }
+            } else {
+                return Err(send_err);
+            }
+        }
+
+        // Pada frame pertama mode HW, verifikasi apakah `hw_get_format` benar-benar memperoleh
+        // permukaan GPU (`hw_pix_fmt`). Bila GPU diam-diam menolak (jatuh ke software 1-thread,
+        // mis. decoder native `av1` single-thread), dan paket ini keyframe, langsung hot-swap
+        // ke `open_multithreaded_video_decoder` (`libdav1d` multi-thread)!
+        if !self.received_any_frame && self.hw_pix_fmt.is_some() {
+            let mut probe_frame = ffmpeg_next::frame::Video::empty();
+            if self.decoder.receive_frame(&mut probe_frame).is_ok() {
+                let actual_pix: ffmpeg_next::ffi::AVPixelFormat = probe_frame.format().into();
+                if Some(actual_pix) != self.hw_pix_fmt {
+                    if packet.is_key() && self.fallback_to_software() {
+                        if self.decoder.send_packet(packet).is_ok() {
+                            self.received_any_frame = true;
+                            return Ok(());
+                        }
+                    }
+                    self.hw_pix_fmt = None;
+                    self.backend_name = "software".to_string();
+                }
+                self.received_any_frame = true;
+                self.pending_frames.push_back(probe_frame);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Ambil 1 frame berikutnya dari `pending_frames` atau langsung dari decoder.
+    fn receive_frame(&mut self, out: &mut ffmpeg_next::frame::Video) -> bool {
+        if let Some(f) = self.pending_frames.pop_front() {
+            *out = f;
+            self.received_any_frame = true;
+            return true;
+        }
+        if self.decoder.receive_frame(out).is_ok() {
+            self.received_any_frame = true;
+            return true;
+        }
+        false
+    }
+
+    /// Salin frame dari permukaan GPU VRAM ke RAM sistem (`self.sw_frame`) jika frame berasal dari HW.
+    /// Panggil HANYA saat frame benar-benar akan dikonversi/ditampilkan (skip pada frame telat / seek GOP)!
+    fn materialize_frame<'s, 'f, 'out>(
+        &'s mut self,
+        raw_frame: &'f ffmpeg_next::frame::Video,
+    ) -> Result<&'out ffmpeg_next::frame::Video, ffmpeg_next::Error>
+    where
+        's: 'out,
+        'f: 'out,
+    {
+        let raw_pix_ffi: ffmpeg_next::ffi::AVPixelFormat = raw_frame.format().into();
+        if Some(raw_pix_ffi) == self.hw_pix_fmt {
+            unsafe {
+                ffmpeg_next::ffi::av_frame_unref(self.sw_frame.as_mut_ptr());
+                let ret = ffmpeg_next::ffi::av_hwframe_transfer_data(
+                    self.sw_frame.as_mut_ptr(),
+                    raw_frame.as_ptr(),
+                    0,
+                );
+                if ret < 0 {
+                    return Err(ffmpeg_next::Error::from(ret));
+                }
+                let _ = ffmpeg_next::ffi::av_frame_copy_props(
+                    self.sw_frame.as_mut_ptr(),
+                    raw_frame.as_ptr(),
+                );
+            }
+            Ok(&self.sw_frame)
+        } else {
+            if self.hw_pix_fmt.is_some() {
+                self.hw_pix_fmt = None;
+                self.backend_name = "software".to_string();
+            }
+            Ok(raw_frame)
+        }
+    }
+}
+
+/// Konverter warna YUV/NV12/P010 -> RGB24 berkecepatan tinggi untuk video 60fps:
+/// 1. Mengaktifkan slice multi-threading internal `libswscale` (`threads = 2..4` via `sws_scale_frame`),
+///    mempercepat konversi 1080p60/4K60 hingga 3-4x dibanding `Context::get` single-thread.
+/// 2. Memakai ulang satu buffer `rgb_frame` sepanjang pemutaran (tidak lagi mengalokasi + dealokasi
+///    `AVFrame` multi-megabyte 60x per detik).
+/// 3. Otomatis menyesuaikan ulang konteks bila format piksel berubah (mis. `NV12` / `P010LE` dari
+///    D3D11VA vs `YUV420P` dari software decoder).
+struct FastRgbScaler {
+    sws_ptr: *mut ffmpeg_next::ffi::SwsContext,
+    fallback: Option<ffmpeg_next::software::scaling::Context>,
+    rgb_frame: Option<ffmpeg_next::frame::Video>,
+    src_fmt: Option<ffmpeg_next::util::format::Pixel>,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+unsafe impl Send for FastRgbScaler {}
+
+impl FastRgbScaler {
+    fn new() -> Self {
+        FastRgbScaler {
+            sws_ptr: std::ptr::null_mut(),
+            fallback: None,
+            rgb_frame: None,
+            src_fmt: None,
+            src_w: 0,
+            src_h: 0,
+            dst_w: 0,
+            dst_h: 0,
+        }
+    }
+
+    fn reset_context(&mut self) {
+        if !self.sws_ptr.is_null() {
+            unsafe {
+                ffmpeg_next::ffi::sws_freeContext(self.sws_ptr);
+            }
+            self.sws_ptr = std::ptr::null_mut();
+        }
+        self.fallback = None;
+    }
+
+    fn ensure_initialized(
+        &mut self,
+        src_fmt: ffmpeg_next::util::format::Pixel,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<(), ffmpeg_next::Error> {
+        if src_w == 0
+            || src_h == 0
+            || dst_w == 0
+            || dst_h == 0
+            || src_fmt == ffmpeg_next::util::format::Pixel::None
+        {
+            return Err(ffmpeg_next::Error::InvalidData);
+        }
+
+        if self.src_fmt == Some(src_fmt)
+            && self.src_w == src_w
+            && self.src_h == src_h
+            && self.dst_w == dst_w
+            && self.dst_h == dst_h
+            && (!self.sws_ptr.is_null() || self.fallback.is_some())
+            && self.rgb_frame.is_some()
+        {
+            return Ok(());
+        }
+
+        self.reset_context();
+        if self.dst_w != dst_w || self.dst_h != dst_h || self.rgb_frame.is_none() {
+            self.rgb_frame = Some(ffmpeg_next::frame::Video::new(
+                ffmpeg_next::util::format::Pixel::RGB24,
+                dst_w,
+                dst_h,
+            ));
+        }
+
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let sws_threads = if dst_w >= 1920 || src_w >= 1920 {
+            cores.clamp(2, 4) as i64
+        } else {
+            cores.clamp(1, 2) as i64
+        };
+
+        let src_pix_ffi: ffmpeg_next::ffi::AVPixelFormat = src_fmt.into();
+        let dst_pix_ffi: ffmpeg_next::ffi::AVPixelFormat =
+            ffmpeg_next::util::format::Pixel::RGB24.into();
+        let flags = ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR.bits() as i64;
+
+        let mut init_ok = false;
+        unsafe {
+            let ctx = ffmpeg_next::ffi::sws_alloc_context();
+            if !ctx.is_null() {
+                let obj = ctx as *mut std::ffi::c_void;
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"srcw\0".as_ptr() as *const std::os::raw::c_char,
+                    src_w as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"srch\0".as_ptr() as *const std::os::raw::c_char,
+                    src_h as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"src_format\0".as_ptr() as *const std::os::raw::c_char,
+                    src_pix_ffi as i32 as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"dstw\0".as_ptr() as *const std::os::raw::c_char,
+                    dst_w as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"dsth\0".as_ptr() as *const std::os::raw::c_char,
+                    dst_h as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"dst_format\0".as_ptr() as *const std::os::raw::c_char,
+                    dst_pix_ffi as i32 as i64,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"sws_flags\0".as_ptr() as *const std::os::raw::c_char,
+                    flags,
+                    0,
+                );
+                let _ = ffmpeg_next::ffi::av_opt_set_int(
+                    obj,
+                    b"threads\0".as_ptr() as *const std::os::raw::c_char,
+                    sws_threads,
+                    0,
+                );
+                if ffmpeg_next::ffi::sws_init_context(
+                    ctx,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) >= 0
+                {
+                    self.sws_ptr = ctx;
+                    init_ok = true;
+                } else {
+                    ffmpeg_next::ffi::sws_freeContext(ctx);
+                }
+            }
+        }
+
+        if !init_ok {
+            let fb = ffmpeg_next::software::scaling::Context::get(
+                src_fmt,
+                src_w,
+                src_h,
+                ffmpeg_next::util::format::Pixel::RGB24,
+                dst_w,
+                dst_h,
+                ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
+            )?;
+            self.fallback = Some(fb);
+        }
+
+        self.src_fmt = Some(src_fmt);
+        self.src_w = src_w;
+        self.src_h = src_h;
+        self.dst_w = dst_w;
+        self.dst_h = dst_h;
+        Ok(())
+    }
+
+    fn scale_to_vec(
+        &mut self,
+        src_frame: &ffmpeg_next::frame::Video,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Vec<u8>, ffmpeg_next::Error> {
+        self.ensure_initialized(
+            src_frame.format(),
+            src_frame.width(),
+            src_frame.height(),
+            dst_w,
+            dst_h,
+        )?;
+
+        let rgb_frame = self.rgb_frame.as_mut().unwrap();
+        if !self.sws_ptr.is_null() {
+            let ret = unsafe {
+                ffmpeg_next::ffi::sws_scale_frame(
+                    self.sws_ptr,
+                    rgb_frame.as_mut_ptr(),
+                    src_frame.as_ptr(),
+                )
+            };
+            if ret < 0 {
+                return Err(ffmpeg_next::Error::from(ret));
+            }
+        } else if let Some(fb) = self.fallback.as_mut() {
+            fb.run(src_frame, rgb_frame)?;
+        } else {
+            return Err(ffmpeg_next::Error::InvalidData);
+        }
+
+        let stride = rgb_frame.stride(0);
+        let row_width = (dst_w as usize) * 3;
+        let total_bytes = (dst_h as usize) * row_width;
+        let raw_data = rgb_frame.data(0);
+        if stride == row_width && raw_data.len() >= total_bytes {
+            Ok(raw_data[..total_bytes].to_vec())
+        } else {
+            let mut data = Vec::with_capacity(total_bytes);
+            for y in 0..(dst_h as usize) {
+                let start = y * stride;
+                if start + row_width <= raw_data.len() {
+                    data.extend_from_slice(&raw_data[start..start + row_width]);
+                }
+            }
+            if data.len() != total_bytes {
+                data.resize(total_bytes, 0);
+            }
+            Ok(data)
+        }
+    }
+}
+
+impl Drop for FastRgbScaler {
+    fn drop(&mut self) {
+        self.reset_context();
+    }
 }
 
 // ═══════════════════════════════════════════════
@@ -130,12 +923,25 @@ impl MediaInfo {
             .map(|c| c.description().to_string())
             .unwrap_or_else(|| "Tidak diketahui".to_string());
 
-        let fps = stream.avg_frame_rate();
-        let fps = if fps.denominator() > 0 {
-            fps.numerator() as f64 / fps.denominator() as f64
-        } else { 0.0 };
+        let fps = {
+            let f = stream.avg_frame_rate();
+            if f.denominator() > 0 && f.numerator() > 0 {
+                f.numerator() as f64 / f.denominator() as f64
+            } else {
+                let r = stream.rate();
+                if r.denominator() > 0 && r.numerator() > 0 {
+                    r.numerator() as f64 / r.denominator() as f64
+                } else {
+                    0.0
+                }
+            }
+        };
 
-        let duration = stream.duration() as f64 * f64::from(stream.time_base());
+        let duration = resolve_duration_secs(
+            &input,
+            stream.duration(),
+            rational_to_f64(stream.time_base()),
+        );
         let bitrate = input.bit_rate() as i64;
 
         let ctx = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
@@ -265,8 +1071,8 @@ impl AudioInfo {
 struct VideoDecoder {
     input_ctx: ffmpeg_next::format::context::Input,
     stream_idx: usize,
-    decoder: ffmpeg_next::decoder::Video,
-    scaler: Option<ffmpeg_next::software::scaling::Context>,
+    pipeline: VideoDecodePipeline,
+    scaler: FastRgbScaler,
     time_base: f64,
     #[pyo3(get)] duration: f64,
     #[pyo3(get)] width: u32,
@@ -277,176 +1083,183 @@ struct VideoDecoder {
 #[pymethods]
 impl VideoDecoder {
     #[new]
-    fn new(file_path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (file_path, hw_accel=true, hw_backend=None))]
+    fn new(file_path: &str, hw_accel: bool, hw_backend: Option<&str>) -> PyResult<Self> {
         init_ffmpeg()?;
         let path = Path::new(file_path);
-        let input_ctx = ffmpeg_next::format::input(&path)
+        let mut input_ctx = ffmpeg_next::format::input(&path)
             .map_err(|e| PyIOError::new_err(format!("Buka file: {}", e)))?;
 
-        let stream = input_ctx.streams()
-            .best(ffmpeg_next::media::Type::Video)
-            .ok_or_else(|| PyValueError::new_err("Tidak ada aliran video"))?;
-        let stream_idx = stream.index();
+        let (stream_idx, time_base, stream_dur, codec, params) = {
+            let stream = input_ctx
+                .streams()
+                .best(ffmpeg_next::media::Type::Video)
+                .ok_or_else(|| PyValueError::new_err("Tidak ada aliran video"))?;
+            (
+                stream.index(),
+                rational_to_f64(stream.time_base()),
+                stream.duration(),
+                stream.parameters().id().name().to_string(),
+                stream.parameters(),
+            )
+        };
+        let duration = resolve_duration_secs(&input_ctx, stream_dur, time_base);
+        discard_other_streams(&mut input_ctx, stream_idx);
 
-        let tb = stream.time_base();
-        let time_base = if tb.denominator() > 0 {
-            tb.numerator() as f64 / tb.denominator() as f64
-        } else { 0.0 };
-
-        let duration = stream.duration() as f64 * time_base;
-        let codec = stream.parameters().id().name().to_string();
-
-        let decoder = open_multithreaded_video_decoder(stream.parameters())
+        let pipeline = VideoDecodePipeline::open(params, hw_accel, hw_backend)
             .map_err(|e| PyRuntimeError::new_err(format!("Buat dekoder: {}", e)))?;
 
-        let (width, height) = (decoder.width(), decoder.height());
+        let (width, height) = (pipeline.width(), pipeline.height());
 
         Ok(VideoDecoder {
-            input_ctx, stream_idx, decoder, scaler: None, time_base, duration, width, height, codec,
+            input_ctx,
+            stream_idx,
+            pipeline,
+            scaler: FastRgbScaler::new(),
+            time_base,
+            duration,
+            width,
+            height,
+            codec,
         })
     }
 
+    #[getter]
+    fn hw_accel_active(&self) -> bool {
+        self.pipeline.is_hw_active()
+    }
+
+    #[getter]
+    fn hw_decoder_name(&self) -> String {
+        self.pipeline.backend_name().to_string()
+    }
+
     fn seek_frame(&mut self, py: Python<'_>, second: f64) -> PyResult<Py<PyArray3<u8>>> {
-        // BUG LAMA (sekarang dibenerin): input_ctx.seek() di ffmpeg-next
-        // manggil avformat_seek_file dengan stream_index = -1 di baliknya,
-        // yang artinya timestamp yang dikasih ke seek() itu HARUS dalam
-        // satuan AV_TIME_BASE (mikrodetik / 1_000_000), BUKAN time_base
-        // stream video. Sebelumnya kode ini pakai `second / self.time_base`
-        // buat DUA hal sekaligus (parameter seek() DAN pembanding
-        // decoded.timestamp()) -- padahal keduanya butuh satuan yang beda.
-        // Efeknya: seek() lompat ke posisi yang salah total di file (bisa
-        // jauh sebelum/sesudah yang dimaksud tergantung time_base-nya),
-        // terus loop pencarian di bawah gagal nemuin frame yang match dalam
-        // 200 paket -> "Bingkai tidak ditemukan". target_ts (buat
-        // dibandingin ke decoded.timestamp()) tetep harus di time_base
-        // stream, itu gak berubah -- yang salah cuma parameter ke seek().
-        let seek_ts = av_time_base_ts(second);
-        let target_ts = (second / self.time_base).round() as i64;
-        self.input_ctx.seek(seek_ts, ..seek_ts)
+        let seek_ts = av_time_base_ts(second.max(0.0));
+        let target_ts = if self.time_base > 0.0 {
+            (second.max(0.0) / self.time_base).round() as i64
+        } else {
+            0
+        };
+        self.input_ctx
+            .seek(seek_ts, ..seek_ts)
             .map_err(|e| PyRuntimeError::new_err(format!("Lompat gagal: {}", e)))?;
-        self.decoder.flush();
+        self.pipeline.flush();
 
-        let mut decoded = ffmpeg_next::frame::Video::empty();
-        let mut packet_count = 0;
-        let max_try = 1500;
-        let mut got_frame = false;
+        let mut raw_frame = ffmpeg_next::frame::Video::empty();
+        let mut candidate: Option<ffmpeg_next::frame::Video> = None;
+        let mut reached_target = false;
+        let mut packet_count = 0usize;
+        let max_try = 2000usize;
 
-        'read_loop: for (stream, packet) in self.input_ctx.packets() {
-            if packet_count > max_try {
-                break;
-            }
-            if stream.index() != self.stream_idx {
-                packet_count += 1;
-                continue;
-            }
-            self.decoder.send_packet(&packet)
-                .map_err(|e| PyRuntimeError::new_err(format!("Kirim paket gagal: {}", e)))?;
-            while self.decoder.receive_frame(&mut decoded).is_ok() {
-                got_frame = true;
-                let ts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
-                if ts >= target_ts {
-                    break 'read_loop;
+        while packet_count <= max_try && !reached_target {
+            let mut pkt = ffmpeg_next::Packet::empty();
+            match pkt.read(&mut self.input_ctx) {
+                Ok(()) => {
+                    if pkt.stream() != self.stream_idx {
+                        continue;
+                    }
+                    packet_count += 1;
+                    if self.pipeline.send_packet(&pkt).is_ok() {
+                        while self.pipeline.receive_frame(&mut raw_frame) {
+                            let ts = raw_frame.pts().or_else(|| raw_frame.timestamp()).unwrap_or(0);
+                            candidate = Some(raw_frame.clone());
+                            if ts >= target_ts {
+                                reached_target = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(_) => {
+                    packet_count += 1;
                 }
             }
-            packet_count += 1;
         }
 
-        if !got_frame {
-            let _ = self.decoder.send_eof();
-            while self.decoder.receive_frame(&mut decoded).is_ok() {
-                got_frame = true;
-                let ts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
+        if !reached_target {
+            let _ = self.pipeline.decoder.send_eof();
+            while self.pipeline.receive_frame(&mut raw_frame) {
+                let ts = raw_frame.pts().or_else(|| raw_frame.timestamp()).unwrap_or(0);
+                candidate = Some(raw_frame.clone());
                 if ts >= target_ts {
                     break;
                 }
             }
         }
 
-        if !got_frame {
-            return Err(PyRuntimeError::new_err("Tidak dapat membaca bingkai"));
-        }
+        let chosen = candidate
+            .ok_or_else(|| PyRuntimeError::new_err("Tidak dapat membaca bingkai"))?;
+        // Hanya 1 frame pemenang yang disalin dari GPU VRAM ke RAM & di-scale ke RGB24!
+        let sw_ref = self
+            .pipeline
+            .materialize_frame(&chosen)
+            .map_err(|e| PyRuntimeError::new_err(format!("Transfer frame HW gagal: {}", e)))?;
+        let data = self
+            .scaler
+            .scale_to_vec(sw_ref, self.width, self.height)
+            .map_err(|e| PyRuntimeError::new_err(format!("Konversi warna gagal: {}", e)))?;
 
-        rgb_from_decoded(py, &decoded, &mut self.scaler, self.decoder.format(), self.width, self.height)
+        let arr = Array3::from_shape_vec((self.height as usize, self.width as usize, 3), data)
+            .map_err(|e| PyRuntimeError::new_err(format!("Array gagal: {}", e)))?;
+        Ok(arr.into_pyarray(py).into())
     }
 
     fn read_next_frame(&mut self, py: Python<'_>) -> PyResult<Py<PyArray3<u8>>> {
-        let mut decoded = ffmpeg_next::frame::Video::empty();
-        let mut got_frame = false;
+        let mut raw_frame = ffmpeg_next::frame::Video::empty();
+        let mut chosen: Option<ffmpeg_next::frame::Video> = None;
 
-        if self.decoder.receive_frame(&mut decoded).is_ok() {
-            got_frame = true;
+        if self.pipeline.receive_frame(&mut raw_frame) {
+            chosen = Some(raw_frame);
         } else {
-            for (stream, packet) in self.input_ctx.packets() {
-                if stream.index() != self.stream_idx { continue; }
-                self.decoder.send_packet(&packet)
-                    .map_err(|e| PyRuntimeError::new_err(format!("Kirim paket: {}", e)))?;
-                if self.decoder.receive_frame(&mut decoded).is_ok() {
-                    got_frame = true;
-                    break;
-                }
-            }
-            if !got_frame {
-                let _ = self.decoder.send_eof();
-                if self.decoder.receive_frame(&mut decoded).is_ok() {
-                    got_frame = true;
+            let mut consecutive_errs = 0u32;
+            loop {
+                let mut pkt = ffmpeg_next::Packet::empty();
+                match pkt.read(&mut self.input_ctx) {
+                    Ok(()) => {
+                        consecutive_errs = 0;
+                        if pkt.stream() != self.stream_idx {
+                            continue;
+                        }
+                        if self.pipeline.send_packet(&pkt).is_ok()
+                            && self.pipeline.receive_frame(&mut raw_frame)
+                        {
+                            chosen = Some(raw_frame);
+                            break;
+                        }
+                    }
+                    Err(ffmpeg_next::Error::Eof) => {
+                        let _ = self.pipeline.decoder.send_eof();
+                        if self.pipeline.receive_frame(&mut raw_frame) {
+                            chosen = Some(raw_frame);
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        consecutive_errs += 1;
+                        if consecutive_errs >= 64 {
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        if !got_frame {
-            return Err(PyRuntimeError::new_err("Akhir video"));
-        }
+        let frame = chosen.ok_or_else(|| PyRuntimeError::new_err("Akhir video"))?;
+        let sw_ref = self
+            .pipeline
+            .materialize_frame(&frame)
+            .map_err(|e| PyRuntimeError::new_err(format!("Transfer frame HW gagal: {}", e)))?;
+        let data = self
+            .scaler
+            .scale_to_vec(sw_ref, self.width, self.height)
+            .map_err(|e| PyRuntimeError::new_err(format!("Konversi warna gagal: {}", e)))?;
 
-        rgb_from_decoded(py, &decoded, &mut self.scaler, self.decoder.format(), self.width, self.height)
+        let arr = Array3::from_shape_vec((self.height as usize, self.width as usize, 3), data)
+            .map_err(|e| PyRuntimeError::new_err(format!("Array gagal: {}", e)))?;
+        Ok(arr.into_pyarray(py).into())
     }
-}
-
-/// Helper bareng: konversi 1 frame YUV/dst hasil decode -> np.array RGB [H,W,3].
-/// Dipisah dari VideoDecoder biar gak duplikat logic scaler+stride-strip.
-fn rgb_from_decoded(
-    py: Python<'_>,
-    decoded: &ffmpeg_next::frame::Video,
-    scaler_slot: &mut Option<ffmpeg_next::software::scaling::Context>,
-    src_format: ffmpeg_next::util::format::Pixel,
-    width: u32,
-    height: u32,
-) -> PyResult<Py<PyArray3<u8>>> {
-    let scaler = match scaler_slot {
-        Some(s) => s,
-        None => {
-            let ctx = ffmpeg_next::software::scaling::Context::get(
-                src_format, width, height,
-                ffmpeg_next::util::format::Pixel::RGB24, width, height,
-                ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
-            ).map_err(|e| PyRuntimeError::new_err(format!("Buat konteks scaling: {}", e)))?;
-            scaler_slot.insert(ctx)
-        }
-    };
-
-    let mut rgb_frame = ffmpeg_next::frame::Video::new(
-        ffmpeg_next::util::format::Pixel::RGB24, width, height,
-    );
-    scaler.run(decoded, &mut rgb_frame)
-        .map_err(|e| PyRuntimeError::new_err(format!("Konversi warna gagal: {}", e)))?;
-
-    let stride = rgb_frame.stride(0);
-    let row_width = (width as usize) * 3;
-    let total_bytes = (height as usize) * row_width;
-    let raw_data = rgb_frame.data(0);
-    let data = if stride == row_width && raw_data.len() >= total_bytes {
-        raw_data[..total_bytes].to_vec()
-    } else {
-        let mut buf = Vec::with_capacity(total_bytes);
-        for y in 0..(height as usize) {
-            let start = y * stride;
-            buf.extend_from_slice(&raw_data[start..start + row_width]);
-        }
-        buf
-    };
-
-    let arr = Array3::from_shape_vec((height as usize, width as usize, 3), data)
-        .map_err(|e| PyRuntimeError::new_err(format!("Array gagal: {}", e)))?;
-    Ok(arr.into_pyarray(py).into())
 }
 
 // ═══════════════════════════════════════════════
@@ -518,68 +1331,52 @@ struct QueuedFrame {
 struct Shared {
     video_q: Mutex<VecDeque<QueuedFrame>>,
 
-    // Buffer sample audio SENDIRI (bukan di sini) -- itu ring buffer
-    // lock-free (`ringbuf`) yang producer-nya dipegang decode thread dan
-    // consumer-nya dipegang callback cpal, gak lewat Shared/Mutex sama
-    // sekali. Dulu di sini ada `audio_buf: Mutex<VecDeque<f32>>`, tapi
-    // Mutex yang dikunci dari REAL-TIME audio callback itu rawan glitch:
-    // begitu decode thread lagi megang lock buat nge-`extend()` (apalagi
-    // pas VecDeque kebetulan perlu realokasi), callback bisa ke-delay
-    // ngelewatin deadline periode audio device -> kedengeran kresek/glitch.
-    // Ring buffer SPSC gak butuh lock sama sekali buat push/pop, jadi
-    // masalah ini ilang di akarnya.
-    audio_buffered_hint: AtomicUsize, // isi ring buffer sample, diupdate decode thread abis tiap push
+    // Kapasitas sample di ring buffer + stretcher, diupdate real-time.
+    audio_buffered_hint: AtomicUsize,
 
-    // [BARU] Snapshot sample audio TERBARU (mono, sudah di-downmix), khusus
-    // buat FFT visualizer (get_spectrum). Sengaja DIPISAH dari ring buffer
-    // playback (`AudioProducer`/`AudioConsumer` di atas) -- itu SPSC dan
-    // sample-nya HABIS begitu dikonsumsi callback cpal (gak bisa "diintip"
-    // tanpa ganggu playback). viz_ring ini cuma buat baca-baca (nampilin
-    // bar spectrum), jadi dipush terus ditulis-timpa (bounded), BUKAN
-    // dikonsumsi/di-pop kayak ring buffer audio asli.
+    // Consumer ring buffer disimpan dalam Arc<Mutex<...>>:
+    // - Di callback real-time cpal: diakses HANYA lewat `try_lock()` (lock-free fast path,
+    //   0 contention saat playback normal, TIDAK PERNAH mem-block thread audio OS).
+    // - Saat seek / loop / hot-recovery stream WASAPI: memungkinkan ring buffer lama
+    //   dikuras langsung walau stream cpal sedang di-pause (menghilangkan bug circular
+    //   wait/deadlock antara `audio_flush` dan stream cpal yang paused), serta memungkinkan
+    //   stream cpal dibangun ulang otomatis bila device audio Windows sempat glitch/putus!
+    audio_consumer: Mutex<Option<Arc<Mutex<AudioConsumer>>>>,
+
+    // Snapshot sample audio TERBARU (mono, sudah di-downmix), khusus FFT visualizer.
     viz_ring: Mutex<VecDeque<f32>>,
-    // One-shot flag: "buang semua sample yg lagi ngendon di ring buffer
-    // SEBELUM lanjut konsumsi normal". Di-set true dari reset_clock() (jadi
-    // otomatis kepasang tiap ada seek/step/loop-restart), dibaca & di-reset
-    // ke false sekali sama audio callback. AMAN dipasang dari decode thread
-    // karena producer gak bisa "clear" ring buffer-nya sendiri (yang megang
-    // posisi baca itu consumer, hidup di thread audio) -- jadi sinyal ini
-    // yang nyuruh consumer-nya sendiri yang beresin.
-    audio_flush: AtomicBool,
 
-    // Jumlah "sample frame" (bukan float individual) yang udah beneran
-    // dibunyikan lewat callback cpal -> ini jadi master clock kalau ada audio.
+    // Sinyal one-shot ke callback cpal untuk me-reset state DSP lokal (history biquad EQ,
+    // WSOLA TimeStretcher, dan `pending`) setelah timeline loncat (seek/loop).
+    // TIDAK menguras `AudioConsumer` di callback supaya sample baru hasil pre-buffering
+    // setelah seek tidak ikut terbuang saat `stream.play()` dinyalakan kembali!
+    audio_reset_dsp: AtomicBool,
+
+    // Di-set true oleh error callback cpal bila WASAPI mengalami device invalidation /
+    // glitch di tengah pemutaran video panjang, supaya `PlayerEngine` otomatis me-rebuild
+    // output stream pada tick UI berikutnya tanpa membuat suara mati sampai akhir video.
+    audio_stream_error: AtomicBool,
+
+    // Jumlah "sample frame" (dalam laju sumber `out_sample_rate`) yang sudah dikonsumsi
+    // lewat callback cpal sejak `reset_clock` terakhir -> menjadi master clock audio.
     audio_frames_played: AtomicU64,
+    // Estimasi latensi buffer output DAC OS (detik, f32::to_bits) dari `OutputCallbackInfo`.
+    audio_latency_bits: AtomicU32,
     out_sample_rate: AtomicI64,
     out_channels: AtomicI64,
     has_audio: AtomicBool,
 
-    // f32 disimpen lewat to_bits()/from_bits() karena gak ada AtomicF32 di
-    // std. 1.0 = full volume, 0.0 = diam. muted dipisah dari volume biar
-    // toggle mute gak ngerusak nilai volume sebelumnya (bisa balik ke
-    // volume yg sama pas di-unmute).
+    // Status aktif Hardware Acceleration (live-updated bila terjadi runtime fallback).
+    hw_accel_active: AtomicBool,
+    hw_decoder_name: Mutex<String>,
+
     volume_bits: AtomicU32,
     muted: AtomicBool,
-
-    // [BARU] Kecepatan playback (1.0 = normal), f32 via to_bits(). Dibaca
-    // audio callback (WSOLA time-stretch) dan Shared::position() (jalur
-    // video-only yang pakai wall-clock). Rentang efektif 0.25 .. 4.0.
     rate_bits: AtomicU32,
 
-    // [BARU] Equalizer 10-band (peaking biquad) + preamp. Koefisien dihitung
-    // di thread Python (set_equalizer) lalu dititipkan di eq_params; audio
-    // callback cpal cuma nyalin pas eq_seq berubah, pakai try_lock() --
-    // callback real-time TIDAK PERNAH nge-block nunggu lock.
     eq_params: Mutex<EqState>,
     eq_seq: AtomicU64,
 
-    // Mekanisme seek pakai "generation counter", BUKAN Option<f64> yang
-    // di-`take()` -- itu cuma bisa dikonsumsi SEKALI sama SATU pembaca.
-    // Sekarang ada 2 thread decode (video & audio) yang masing-masing
-    // butuh tau ada seek baru & ngerjain seek versi mereka sendiri (buka
-    // file handle sendiri-sendiri) -- generation counter bikin keduanya
-    // bisa independen ngecek "apa ada seek yang belom gue apply?" tanpa
-    // rebutan konsumsi satu sinyal yang sama.
     seek_seq: AtomicU64,
     video_acked_seq: AtomicU64,
     audio_acked_seq: AtomicU64,
@@ -588,45 +1385,46 @@ struct Shared {
     playing: AtomicBool,
     stop: AtomicBool,
     eof: AtomicBool,
-    // [BARU] True cuma setelah audio_decode_loop bener2 full-drain (physical
-    // EOF file audio + drain decode-delay buffer). Dipakai bareng `eof`
-    // (yang cuma dikontrol video_decode_loop) di is_eof() -- tanpa ini,
-    // sisi caller (Python) bisa manggil close()/pindah track begitu VIDEO
-    // abis, padahal audio thread masih proses nyelesain sisa decode (mis.
-    // lagi bridging gap PTS gede) -> sisa audio ASLI abis titik itu ikut
-    // ke-drop paksa pas thread di-stop dari luar.
     audio_eof: AtomicBool,
 
-    // Auto-restart dari awal kalau nyampe EOF.
     loop_enabled: AtomicBool,
-    // Sinyal one-shot ke decode thread: "decode & tampilin SATU frame video
-    // lagi walopun lagi paused". Dipakai buat frame-step (scrubbing per-frame).
     step_request: AtomicBool,
 
-    // Basis clock: pts pemutaran dimulai dari sini + (waktu berjalan sejak play()).
-    // Dipakai kalau video tanpa audio, atau sebelum audio callback mulai jalan.
-    clock_base_pts: Mutex<f64>,
+    // Lock-free f64 (via to_bits/from_bits) agar pembacaan `position()` 60-100x/detik dari
+    // thread video, thread audio, dan UI Python bebas dari contention Mutex!
+    clock_base_pts_bits: AtomicU64,
     clock_base_wall: Mutex<Option<Instant>>,
-    // [BARU] True kalau setelah seek, stream audio cpal belum dinyalakan kembali
-    // karena sedang menunggu decode thread video & audio menyiapkan frame di titik
-    // seek (non-blocking seek agar UI tidak freeze saat scrubbing VP9 GOP panjang).
     seek_resuming: AtomicBool,
-    // [BARU] True kalau setelah seek (baik saat playing maupun paused), frame video
-    // pertama hasil seek belum diambil oleh get_frame(). Dipakai agar hanya 1 frame
-    // pertama hasil seek yang langsung ditampilkan, dan TIDAK menguras antrian
-    // readahead video_q saat playback berada dalam kondisi paused biasa!
     force_first_frame: AtomicBool,
 }
 
 impl Shared {
+    #[inline]
+    fn clock_base_pts(&self) -> f64 {
+        f64::from_bits(self.clock_base_pts_bits.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn set_clock_base_pts(&self, pts: f64) {
+        self.clock_base_pts_bits
+            .store(pts.to_bits(), Ordering::Relaxed);
+    }
+
     fn position(&self) -> f64 {
         if self.has_audio.load(Ordering::Relaxed) {
             let sr = self.out_sample_rate.load(Ordering::Relaxed).max(1) as f64;
-            let base = *self.clock_base_pts.lock().unwrap();
+            let base = self.clock_base_pts();
             let frames = self.audio_frames_played.load(Ordering::Relaxed) as f64;
-            base + frames / sr
+            if frames > 0.0 {
+                let latency =
+                    f32::from_bits(self.audio_latency_bits.load(Ordering::Relaxed)) as f64;
+                let rate = self.rate();
+                (base + (frames / sr) - (latency * rate)).max(base)
+            } else {
+                base
+            }
         } else {
-            let base = *self.clock_base_pts.lock().unwrap();
+            let base = self.clock_base_pts();
             if self.seek_resuming.load(Ordering::Relaxed) {
                 return base;
             }
@@ -645,8 +1443,7 @@ impl Shared {
         if r.is_finite() && r > 0.0 { r } else { 1.0 }
     }
 
-    /// Volume yang beneran dipakai di audio callback: 0 kalau lagi muted,
-    /// selain itu ya volume_bits apa adanya.
+    /// Volume efektif di audio callback: 0 kalau muted.
     fn effective_volume(&self) -> f32 {
         if self.muted.load(Ordering::Relaxed) {
             0.0
@@ -655,24 +1452,34 @@ impl Shared {
         }
     }
 
-    /// Bekukan clock di posisi sekarang TANPA nge-flush ring buffer audio.
-    /// Dipakai buat pause() -- beda sama seek/step, pause itu bukan
-    /// diskontinuitas timeline, buffer readahead yang udah kebentuk masih
-    /// 100% valid buat dilanjutin pas resume, jadi jangan dibuang.
-    fn freeze_clock(&self, pts: f64) {
-        *self.clock_base_pts.lock().unwrap() = pts;
-        *self.clock_base_wall.lock().unwrap() = Some(Instant::now());
-        self.audio_frames_played.store(0, Ordering::Relaxed);
+    /// Kuras langsung sisa sampel lama di `AudioConsumer` (aman dipanggil saat stream cpal
+    /// paused!) dan minta callback cpal membersihkan history DSP (EQ/WSOLA) di panggilan berikutnya.
+    fn drain_audio_ring(&self) {
+        let arc_opt = self.audio_consumer.lock().unwrap().clone();
+        if let Some(c_arc) = arc_opt {
+            if let Ok(mut c) = c_arc.lock() {
+                while c.try_pop().is_some() {}
+            }
+        }
+        self.audio_reset_dsp.store(true, Ordering::SeqCst);
+        self.audio_buffered_hint.store(0, Ordering::SeqCst);
     }
 
-    /// Reset clock ke titik waktu tertentu KARENA timeline abis loncat:
-    /// seek manual, frame-step, atau auto-restart loop. Beda sama
-    /// freeze_clock(), ini JUGA nge-flush ring buffer audio -- sample lama
-    /// yg masih ngendon di situ udah gak valid lagi buat posisi baru ini.
+    /// Bekukan wall-clock khusus jalur tanpa audio (`!has_audio`).
+    /// PENTING: Untuk `has_audio == true`, `pause()` TIDAK mereset `audio_frames_played`
+    /// supaya penghitung frame audio tetap sinkron 1:1 dengan `pushed_frames_since_reset`
+    /// di `audio_decode_loop` tanpa race condition saat pause/resume berulang kali!
+    fn freeze_wall_clock(&self, pts: f64) {
+        self.set_clock_base_pts(pts);
+        *self.clock_base_wall.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// Reset clock ke titik waktu tertentu KARENA timeline loncat (seek, step_frame, loop).
     fn reset_clock(&self, pts: f64) {
-        self.freeze_clock(pts);
-        self.audio_flush.store(true, Ordering::Relaxed);
-        self.audio_buffered_hint.store(0, Ordering::Relaxed);
+        self.set_clock_base_pts(pts);
+        *self.clock_base_wall.lock().unwrap() = Some(Instant::now());
+        self.audio_frames_played.store(0, Ordering::SeqCst);
+        self.drain_audio_ring();
     }
 }
 
@@ -897,14 +1704,275 @@ impl TimeStretcher {
     }
 }
 
-const MAX_VIDEO_FRAMES: usize = 90; // ~3 detik @30fps, batas memori readahead
-const LATE_FRAME_DROP_SEC: f64 = 0.1; // frame yg telat >100ms dianggap basi
+const LATE_FRAME_DROP_SEC: f64 = 0.045; // batas toleransi lip-sync ITU (~45ms, ~2.7 frame @60fps)
 
 // [BARU] Kapasitas viz_ring (jumlah sample mono). 8192 cukup buat FFT
 // visualizer sampe fft_size besar (mis. 4096) sambil nyisain sedikit
 // headroom, tanpa nyimpen histori kepanjangan (gak butuh detik-detik lalu,
 // cuma "sesaat sebelum sekarang" buat digambar tiap frame UI).
 const VIZ_RING_CAP: usize = 8192;
+
+/// Bangun output stream `cpal` (mendukung F32, I16, dan U16) yang terhubung ke
+/// `consumer_arc`. Dipakai saat inisialisasi awal `PlayerEngine::new()` maupun
+/// saat auto-recovery bila device audio WASAPI sempat error/berganti di tengah
+/// pemutaran video panjang. Stream dikembalikan dalam keadaan paused.
+fn build_cpal_output_stream(
+    shared: &Arc<Shared>,
+    consumer_arc: Arc<Mutex<AudioConsumer>>,
+    previous_rate_ch: Option<(u32, u16)>,
+) -> Option<cpal::Stream> {
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    let cfg = device.default_output_config().ok()?;
+
+    let sample_rate_u32 = cfg.sample_rate();
+    let channels_u16 = cfg.channels();
+    let sample_rate = sample_rate_u32 as i64;
+    let channels = channels_u16 as i64;
+    shared.out_sample_rate.store(sample_rate, Ordering::Relaxed);
+    shared.out_channels.store(channels, Ordering::Relaxed);
+
+    // Bila auto-recovery beralih ke device baru dengan sample-rate / channel berbeda,
+    // bersihkan sisa sampel format lama agar pitch/channel tidak kacau.
+    if let Some((prev_sr, prev_ch)) = previous_rate_ch {
+        if prev_sr != sample_rate_u32 || prev_ch != channels_u16 {
+            if let Ok(mut c) = consumer_arc.lock() {
+                while c.try_pop().is_some() {}
+            }
+            shared.audio_buffered_hint.store(0, Ordering::SeqCst);
+        }
+    }
+
+    let sample_format = cfg.sample_format();
+    let stream_cfg: cpal::StreamConfig = cfg.into();
+
+    let eq_ch = (channels as usize).max(1);
+    let mut eq_hist: Vec<[f64; 2]> = vec![[0.0; 2]; eq_ch * EQ_BANDS];
+    let mut eq_local = EqState::default();
+    let mut eq_seen: u64 = 0;
+
+    let mut stretcher = TimeStretcher::new(sample_rate_u32, eq_ch);
+    let mut pending: VecDeque<f32> =
+        VecDeque::with_capacity((stretcher.n + stretcher.tol * 2 + 4096) * eq_ch);
+
+    let shared_cb = Arc::clone(shared);
+    let mut render_f32 = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+        // Ukur latensi output DAC aktual OS agar master clock video terkunci ke momen
+        // suara benar-benar keluar di speaker (bukan saat baru masuk endpoint buffer).
+        let ts = info.timestamp();
+        let lat = ts.playback.duration_since(ts.callback);
+        let secs = lat.as_secs_f32().clamp(0.0, 0.25);
+        shared_cb
+            .audio_latency_bits
+            .store(secs.to_bits(), Ordering::Relaxed);
+
+        // Jika baru saja ada seek/loop, bersihkan state filter lokal (EQ + WSOLA)
+        // TANPA menguras `consumer_arc` (karena `consumer_arc` sudah berisi sampel baru
+        // hasil pre-buffering setelah seek!) dan langsung lanjutkan render di callback ini.
+        if shared_cb.audio_reset_dsp.swap(false, Ordering::SeqCst) {
+            for h in eq_hist.iter_mut() {
+                *h = [0.0; 2];
+            }
+            stretcher.clear();
+            pending.clear();
+        }
+
+        let mut consumer_guard = match consumer_arc.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                for sample in data.iter_mut() {
+                    *sample = 0.0;
+                }
+                return;
+            }
+        };
+        let consumer: &mut AudioConsumer = &mut *consumer_guard;
+
+        let ch = eq_ch;
+        let vol = shared_cb.effective_volume();
+        let mut popped_samples = 0usize;
+
+        let seq = shared_cb.eq_seq.load(Ordering::Acquire);
+        if seq != eq_seen {
+            if let Ok(g) = shared_cb.eq_params.try_lock() {
+                eq_local = *g;
+                eq_seen = seq;
+            }
+        }
+        let eq_active =
+            eq_local.enabled && (eq_local.n > 0 || (eq_local.preamp - 1.0).abs() > 1e-6);
+
+        let rate = shared_cb.rate();
+        if (rate - 1.0).abs() > 0.005 {
+            let eof = shared_cb.audio_eof.load(Ordering::Relaxed);
+            let frames_needed = data.len() / ch;
+            {
+                let mut ingest = |s: f32, c: usize| -> f32 {
+                    if !eq_active {
+                        return s;
+                    }
+                    let c = c % eq_ch;
+                    let hist = &mut eq_hist[c * EQ_BANDS..(c + 1) * EQ_BANDS];
+                    let mut x = (s * eq_local.preamp) as f64;
+                    for b in 0..eq_local.n {
+                        let k = &eq_local.bands[b];
+                        let y = k[0] * x + hist[b][0];
+                        hist[b][0] = k[1] * x - k[3] * y + hist[b][1];
+                        hist[b][1] = k[2] * x - k[4] * y;
+                        x = y;
+                    }
+                    (x as f32).clamp(-1.0, 1.0)
+                };
+                while stretcher.outq.len() / ch < frames_needed {
+                    if !stretcher.produce_hop(consumer, &mut pending, rate, eof, &mut ingest) {
+                        break;
+                    }
+                }
+            }
+
+            let mut popped = 0usize;
+            for sample in data.iter_mut() {
+                if let Some(v) = stretcher.outq.pop_front() {
+                    *sample = v * vol;
+                    popped += 1;
+                } else {
+                    *sample = 0.0;
+                }
+            }
+
+            shared_cb.audio_buffered_hint.store(
+                consumer.occupied_len() + pending.len() + stretcher.buffered_samples(),
+                Ordering::Relaxed,
+            );
+
+            if popped >= ch {
+                let adv = (popped / ch) as f64 * rate + stretcher.adv_carry;
+                let whole = adv.floor();
+                stretcher.adv_carry = adv - whole;
+                shared_cb
+                    .audio_frames_played
+                    .fetch_add(whole as u64, Ordering::Relaxed);
+            } else if shared_cb.audio_eof.load(Ordering::Relaxed)
+                && shared_cb.playing.load(Ordering::Relaxed)
+            {
+                let adv = (data.len() / ch) as f64 * rate + stretcher.adv_carry;
+                let whole = adv.floor();
+                stretcher.adv_carry = adv - whole;
+                shared_cb
+                    .audio_frames_played
+                    .fetch_add(whole as u64, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        if stretcher.has_state() {
+            stretcher.dump_into(&mut pending);
+        }
+
+        for (i, sample) in data.iter_mut().enumerate() {
+            let (src, from_pending) = match pending.pop_front() {
+                Some(p) => (Some(p), true),
+                None => (consumer.try_pop(), false),
+            };
+            if let Some(s) = src {
+                let mut v = s;
+                if eq_active && !from_pending {
+                    let c = i % eq_ch;
+                    let hist = &mut eq_hist[c * EQ_BANDS..(c + 1) * EQ_BANDS];
+                    let mut x = (s * eq_local.preamp) as f64;
+                    for b in 0..eq_local.n {
+                        let k = &eq_local.bands[b];
+                        let y = k[0] * x + hist[b][0];
+                        hist[b][0] = k[1] * x - k[3] * y + hist[b][1];
+                        hist[b][1] = k[2] * x - k[4] * y;
+                        x = y;
+                    }
+                    v = (x as f32).clamp(-1.0, 1.0);
+                }
+                *sample = v * vol;
+                popped_samples += 1;
+            } else {
+                *sample = 0.0;
+            }
+        }
+
+        shared_cb
+            .audio_buffered_hint
+            .store(consumer.occupied_len() + pending.len(), Ordering::Relaxed);
+
+        if popped_samples > 0 {
+            shared_cb
+                .audio_frames_played
+                .fetch_add((popped_samples / ch) as u64, Ordering::Relaxed);
+        } else if shared_cb.audio_eof.load(Ordering::Relaxed)
+            && shared_cb.playing.load(Ordering::Relaxed)
+        {
+            shared_cb
+                .audio_frames_played
+                .fetch_add((data.len() / ch) as u64, Ordering::Relaxed);
+        }
+    };
+
+    let shared_err = Arc::clone(shared);
+    let err_fn = move |err| {
+        eprintln!("[media_engine] audio stream error (dijadwalkan auto-recover): {err}");
+        shared_err.audio_stream_error.store(true, Ordering::SeqCst);
+    };
+
+    let build_res: Option<Result<cpal::Stream, cpal::Error>> = match sample_format {
+        cpal::SampleFormat::F32 => Some(device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                render_f32(data, info);
+            },
+            err_fn,
+            None,
+        )),
+        cpal::SampleFormat::I16 => {
+            let mut scratch: Vec<f32> = Vec::with_capacity(4096 * eq_ch);
+            Some(device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    if scratch.len() < data.len() {
+                        scratch.resize(data.len(), 0.0);
+                    }
+                    render_f32(&mut scratch[..data.len()], info);
+                    for (out, &s) in data.iter_mut().zip(scratch.iter()) {
+                        *out = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                },
+                err_fn,
+                None,
+            ))
+        }
+        cpal::SampleFormat::U16 => {
+            let mut scratch: Vec<f32> = Vec::with_capacity(4096 * eq_ch);
+            Some(device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    if scratch.len() < data.len() {
+                        scratch.resize(data.len(), 0.0);
+                    }
+                    render_f32(&mut scratch[..data.len()], info);
+                    for (out, &s) in data.iter_mut().zip(scratch.iter()) {
+                        *out = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                    }
+                },
+                err_fn,
+                None,
+            ))
+        }
+        _ => None,
+    };
+
+    match build_res {
+        Some(Ok(stream)) => {
+            let _ = stream.pause();
+            Some(stream)
+        }
+        _ => None,
+    }
+}
 
 #[pyclass(unsendable)]
 struct PlayerEngine {
@@ -917,81 +1985,64 @@ struct PlayerEngine {
     #[pyo3(get)] height: u32,
     #[pyo3(get)] fps: f64,
     #[pyo3(get)] has_audio: bool,
-    // [BARU] True kalau file punya stream video. Dulu PlayerEngine cuma bisa
-    // dipakai buat file yang PASTI ada videonya (constructor gagal keras
-    // kalau gak nemu stream video) -- itu bikin dia gak bisa dipakai buat
-    // playback file AUDIO MURNI (mp3/flac/wav/dll) kayak yang dipakai
-    // audio_cutter.py & advanced_tag_editorv87.py (dulu masih pakai
-    // QMediaPlayer/QAudioOutput dari QtMultimedia buat kasus ini). Sekarang
-    // video jadi opsional: kalau gak ada stream video, width/height/fps
-    // dikosongin (0) dan has_video = false, TAPI decode+playback AUDIO
-    // tetep jalan normal lewat audio_decode_loop() seperti biasa.
     #[pyo3(get)] has_video: bool,
 }
 
 #[pymethods]
 impl PlayerEngine {
     #[new]
-    fn new(file_path: &str) -> PyResult<Self> {
+    #[pyo3(signature = (file_path, hw_accel=true, hw_backend=None))]
+    fn new(file_path: &str, hw_accel: bool, hw_backend: Option<&str>) -> PyResult<Self> {
         init_ffmpeg()?;
 
         let path = Path::new(file_path);
         let probe = ffmpeg_next::format::input(&path)
             .map_err(|e| PyIOError::new_err(format!("Buka file: {}", e)))?;
 
-        // [BARU] Video sekarang OPSIONAL. video_decode_loop() (BAGIAN 3)
-        // sendiri udah aman dipanggil buat file tanpa video sama sekali --
-        // dia `return` langsung begitu gak nemu stream video (lihat awal
-        // fungsinya), jadi thread video-nya idle/exit cepat tanpa ganggu
-        // apapun. Yang HARUS diubah di sini cuma bagian probe metadata
-        // (duration/width/height/fps), yang sebelumnya wajib ambil dari
-        // stream video dan bakal gagal keras (`ok_or_else` -> Err) kalau
-        // stream itu gak ada.
         let vstream_opt = probe.streams().best(ffmpeg_next::media::Type::Video);
         let has_video = vstream_opt.is_some();
         let mut duration = 0.0f64;
         let mut width = 0u32;
         let mut height = 0u32;
         let mut fps = 0.0f64;
+        let mut initial_hw_active = false;
+        let mut initial_hw_name = "none".to_string();
 
         if let Some(vstream) = vstream_opt {
-            let vtb = vstream.time_base();
-            let vtb = if vtb.denominator() > 0 { vtb.numerator() as f64 / vtb.denominator() as f64 } else { 0.0 };
-            duration = vstream.duration() as f64 * vtb;
+            let vtb = rational_to_f64(vstream.time_base());
+            duration = resolve_duration_secs(&probe, vstream.duration(), vtb);
             fps = {
                 let f = vstream.avg_frame_rate();
-                if f.denominator() > 0 { f.numerator() as f64 / f.denominator() as f64 } else { 30.0 }
+                if f.denominator() > 0 && f.numerator() > 0 {
+                    f.numerator() as f64 / f.denominator() as f64
+                } else {
+                    let r = vstream.rate();
+                    if r.denominator() > 0 && r.numerator() > 0 {
+                        r.numerator() as f64 / r.denominator() as f64
+                    } else {
+                        30.0
+                    }
+                }
             };
-            let vctx = ffmpeg_next::codec::context::Context::from_parameters(vstream.parameters())
-                .map_err(|e| PyRuntimeError::new_err(format!("Konteks dekoder video: {}", e)))?;
-            let vdec_probe = vctx.decoder().video()
+            let vprobe = VideoDecodePipeline::open(vstream.parameters(), hw_accel, hw_backend)
                 .map_err(|e| PyRuntimeError::new_err(format!("Buat dekoder video: {}", e)))?;
-            width = vdec_probe.width();
-            height = vdec_probe.height();
-            drop(vdec_probe);
+            width = vprobe.width();
+            height = vprobe.height();
+            initial_hw_active = vprobe.is_hw_active();
+            initial_hw_name = vprobe.backend_name().to_string();
+            drop(vprobe);
         }
 
         let has_audio = probe.streams().best(ffmpeg_next::media::Type::Audio).is_some();
 
-        // [BARU] File audio murni (gak ada stream video sama sekali): durasi
-        // gak bisa diambil dari stream video (gak ada), jadi diambil dari
-        // stream audio -- pola sama kayak AudioInfo::new() (BAGIAN 1):
-        // durasi per-stream dulu, fallback ke durasi container kalau
-        // per-stream-nya gak ke-isi.
-        if !has_video {
-            if let Some(astream) = probe.streams().best(ffmpeg_next::media::Type::Audio) {
-                let atb = astream.time_base();
-                let atb = if atb.denominator() > 0 { atb.numerator() as f64 / atb.denominator() as f64 } else { 0.0 };
-                let astream_duration = astream.duration() as f64 * atb;
-                duration = if astream_duration > 0.0 {
-                    astream_duration
-                } else {
-                    (probe.duration() as f64 / 1_000_000.0).max(0.0)
-                };
+        if let Some(astream) = probe.streams().best(ffmpeg_next::media::Type::Audio) {
+            let atb = rational_to_f64(astream.time_base());
+            let adur = resolve_duration_secs(&probe, astream.duration(), atb);
+            if !has_video || adur > duration {
+                duration = adur;
             }
         }
 
-        // File gak punya video MAUPUN audio -- gak ada apa-apa buat diputer.
         if !has_video && !has_audio {
             return Err(PyValueError::new_err("Tidak ada aliran video atau audio yang bisa diputar"));
         }
@@ -1001,12 +2052,17 @@ impl PlayerEngine {
         let shared = Arc::new(Shared {
             video_q: Mutex::new(VecDeque::new()),
             audio_buffered_hint: AtomicUsize::new(0),
+            audio_consumer: Mutex::new(None),
             viz_ring: Mutex::new(VecDeque::with_capacity(VIZ_RING_CAP)),
-            audio_flush: AtomicBool::new(false),
+            audio_reset_dsp: AtomicBool::new(false),
+            audio_stream_error: AtomicBool::new(false),
             audio_frames_played: AtomicU64::new(0),
+            audio_latency_bits: AtomicU32::new(0.0f32.to_bits()),
             out_sample_rate: AtomicI64::new(48000),
             out_channels: AtomicI64::new(2),
             has_audio: AtomicBool::new(has_audio),
+            hw_accel_active: AtomicBool::new(initial_hw_active),
+            hw_decoder_name: Mutex::new(initial_hw_name),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             rate_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -1019,244 +2075,34 @@ impl PlayerEngine {
             playing: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             eof: AtomicBool::new(false),
-            audio_eof: AtomicBool::new(false), // [BARU]
+            audio_eof: AtomicBool::new(false),
             loop_enabled: AtomicBool::new(false),
             step_request: AtomicBool::new(false),
-            clock_base_pts: Mutex::new(0.0),
+            clock_base_pts_bits: AtomicU64::new(0.0f64.to_bits()),
             clock_base_wall: Mutex::new(None),
             seek_resuming: AtomicBool::new(false),
             force_first_frame: AtomicBool::new(false),
         });
 
-        // ── Setup cpal output stream (kalau ada audio) ──
-        // Callback ini jalan di audio thread milik OS (real-time), jadi
-        // JANGAN pernah block lama di sini. Buffer sample-nya pakai ring
-        // buffer SPSC lock-free (`ringbuf`), bukan Mutex<VecDeque> -- Mutex
-        // yang dikunci dari sini rawan bikin glitch kalau decode thread
-        // kebetulan lagi megang lock pas callback butuh jalan (apalagi kalau
-        // sampe ada realokasi Vec di baliknya).
         let mut audio_stream: Option<cpal::Stream> = None;
         let mut audio_producer: Option<AudioProducer> = None;
         if has_audio {
-            let host = cpal::default_host();
-            if let Some(device) = host.default_output_device() {
-                if let Ok(cfg) = device.default_output_config() {
-                    // [UPDATE cpal 0.15 -> 0.18] `SampleRate` sejak 0.17 udah
-                    // bukan tuple struct lagi, tapi type alias `u32` langsung
-                    // -- jadi `.0` di sini dihapus (dulu `cfg.sample_rate().0`).
-                    let sample_rate = cfg.sample_rate() as i64;
-                    let channels = cfg.channels() as i64;
-                    shared.out_sample_rate.store(sample_rate, Ordering::Relaxed);
-                    shared.out_channels.store(channels, Ordering::Relaxed);
+            // Alokasi kapasitas ring buffer cukup besar (~3 detik @96kHz stereo minimum)
+            // agar aman walau sample rate device tinggi atau berganti saat hot-recovery.
+            let default_sr = cpal::default_host()
+                .default_output_device()
+                .and_then(|d| d.default_output_config().ok())
+                .map(|c| (c.sample_rate() as usize, c.channels() as usize))
+                .unwrap_or((48000, 2));
+            let capacity = (default_sr.0.max(48000) * default_sr.1.max(2) * 3).max(65536);
+            let rb = ringbuf::HeapRb::<f32>::new(capacity);
+            let (producer, consumer): (AudioProducer, AudioConsumer) = rb.split();
+            let consumer_arc = Arc::new(Mutex::new(consumer));
 
-                    // ~3 detik headroom -- lebih gede dikit drpd batas
-                    // backpressure (a_cap, ~2 detik di decode thread) biar
-                    // producer nyaris gak pernah kejadian nabrak penuh.
-                    let capacity = ((sample_rate as usize) * (channels as usize) * 3).max(4096);
-                    let rb = ringbuf::HeapRb::<f32>::new(capacity);
-                    let (producer, mut consumer): (AudioProducer, AudioConsumer) = rb.split();
-
-                    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
-                    let shared_cb = Arc::clone(&shared);
-
-                    // [BARU] State EQ lokal milik audio callback (dialokasi
-                    // di sini, BUKAN di dalam callback): history biquad
-                    // (z1, z2) per channel per band, snapshot parameter
-                    // terakhir, dan versi (eq_seq) yang terakhir dibaca.
-                    let eq_ch = (channels as usize).max(1);
-                    let mut eq_hist: Vec<[f64; 2]> = vec![[0.0; 2]; eq_ch * EQ_BANDS];
-                    let mut eq_local = EqState::default();
-                    let mut eq_seen: u64 = 0;
-
-                    // [BARU] State time-stretch (variable speed). Dialokasi di
-                    // sini, BUKAN di dalam callback. `pending` nampung sisa
-                    // input pas rate balik ke 1.0 (lihat dump_into).
-                    let mut stretcher = TimeStretcher::new(sample_rate as u32, eq_ch);
-                    let mut pending: VecDeque<f32> = VecDeque::with_capacity(
-                        (stretcher.n + stretcher.tol * 2 + 4096) * eq_ch,
-                    );
-
-                    // [UPDATE cpal 0.18] Sejak 0.18 semua enum error per-operasi
-                    // (BuildStreamError, StreamError, dkk) udah dilebur jadi satu
-                    // `cpal::Error` (gak ada varian publik yang bisa dikonstruksi
-                    // manual kayak `StreamConfigNotSupported` dulu). Karena di sini
-                    // kita cuma butuh tau "berhasil bikin stream atau enggak" (gak
-                    // butuh cabang per jenis error), pembungkusnya diganti jadi
-                    // `Option` -- cabang selain F32 gak manggil build_output_stream
-                    // sama sekali (jadi gak perlu bikin nilai error tiruan).
-                    let build_result: Option<Result<cpal::Stream, cpal::Error>> = match cfg.sample_format() {
-                        cpal::SampleFormat::F32 => Some(device.build_output_stream(
-                            stream_cfg,
-                            move |data: &mut [f32], _| {
-                                if shared_cb.audio_flush.swap(false, Ordering::SeqCst) {
-                                    while consumer.try_pop().is_some() {}
-                                    shared_cb.audio_buffered_hint.store(0, Ordering::SeqCst);
-                                    // Timeline loncat (seek): buang history filter biar
-                                    // ekor audio lama gak "bocor" ke posisi baru.
-                                    for h in eq_hist.iter_mut() { *h = [0.0; 2]; }
-                                    stretcher.clear();
-                                    pending.clear();
-                                    for sample in data.iter_mut() {
-                                        *sample = 0.0;
-                                    }
-                                    return;
-                                }
-                                let ch = shared_cb.out_channels.load(Ordering::Relaxed).max(1) as usize;
-                                let vol = shared_cb.effective_volume();
-                                let mut popped_samples = 0usize;
-
-                                // Ambil parameter EQ terbaru kalau ada perubahan.
-                                // try_lock: kalau lagi dipegang thread Python, coba
-                                // lagi di callback berikutnya (gak pernah block).
-                                let seq = shared_cb.eq_seq.load(Ordering::Acquire);
-                                if seq != eq_seen {
-                                    if let Ok(g) = shared_cb.eq_params.try_lock() {
-                                        eq_local = *g;
-                                        eq_seen = seq;
-                                    }
-                                }
-                                let eq_active = eq_local.enabled
-                                    && (eq_local.n > 0 || (eq_local.preamp - 1.0).abs() > 1e-6);
-
-                                // [BARU] Variable speed. rate ~1.0 -> jalur normal di
-                                // bawah (persis kayak sebelumnya). Selain itu ->
-                                // WSOLA: pitch tetap, durasi berubah.
-                                let rate = shared_cb.rate();
-                                if (rate - 1.0).abs() > 0.005 {
-                                    let eof = shared_cb.audio_eof.load(Ordering::Relaxed);
-                                    let frames_needed = data.len() / ch;
-                                    {
-                                        // EQ dijalankan di sisi INPUT (sample sumber),
-                                        // jadi history biquad-nya tetap kontinu.
-                                        let mut ingest = |s: f32, c: usize| -> f32 {
-                                            if !eq_active { return s; }
-                                            let c = c % eq_ch;
-                                            let hist = &mut eq_hist[c * EQ_BANDS..(c + 1) * EQ_BANDS];
-                                            let mut x = (s * eq_local.preamp) as f64;
-                                            for b in 0..eq_local.n {
-                                                let k = &eq_local.bands[b];
-                                                let y = k[0] * x + hist[b][0];
-                                                hist[b][0] = k[1] * x - k[3] * y + hist[b][1];
-                                                hist[b][1] = k[2] * x - k[4] * y;
-                                                x = y;
-                                            }
-                                            (x as f32).clamp(-1.0, 1.0)
-                                        };
-                                        while stretcher.outq.len() / ch < frames_needed {
-                                            if !stretcher.produce_hop(&mut consumer, &mut pending, rate, eof, &mut ingest) {
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    let mut popped = 0usize;
-                                    for sample in data.iter_mut() {
-                                        if let Some(v) = stretcher.outq.pop_front() {
-                                            *sample = v * vol;
-                                            popped += 1;
-                                        } else {
-                                            *sample = 0.0;
-                                        }
-                                    }
-
-                                    shared_cb.audio_buffered_hint.store(
-                                        consumer.occupied_len() + pending.len() + stretcher.buffered_samples(),
-                                        Ordering::Relaxed,
-                                    );
-
-                                    // Master clock = frame SUMBER yang lewat: tiap frame
-                                    // output mewakili `rate` frame sumber.
-                                    if popped >= ch {
-                                        let adv = (popped / ch) as f64 * rate + stretcher.adv_carry;
-                                        let whole = adv.floor();
-                                        stretcher.adv_carry = adv - whole;
-                                        shared_cb.audio_frames_played.fetch_add(whole as u64, Ordering::Relaxed);
-                                    } else if shared_cb.audio_eof.load(Ordering::Relaxed)
-                                        && shared_cb.playing.load(Ordering::Relaxed)
-                                    {
-                                        let adv = (data.len() / ch) as f64 * rate + stretcher.adv_carry;
-                                        let whole = adv.floor();
-                                        stretcher.adv_carry = adv - whole;
-                                        shared_cb.audio_frames_played.fetch_add(whole as u64, Ordering::Relaxed);
-                                    }
-                                    return;
-                                }
-                                // Balik ke 1.0x: pindahin sisa input stretcher biar gak
-                                // ada audio yang loncat/ilang.
-                                if stretcher.has_state() {
-                                    stretcher.dump_into(&mut pending);
-                                }
-
-                                for (i, sample) in data.iter_mut().enumerate() {
-                                    let (src, from_pending) = match pending.pop_front() {
-                                        Some(p) => (Some(p), true),
-                                        None => (consumer.try_pop(), false),
-                                    };
-                                    if let Some(s) = src {
-                                        let mut v = s;
-                                        // Sample dari `pending` udah ke-EQ di jalur stretch.
-                                        if eq_active && !from_pending {
-                                            let c = i % eq_ch;
-                                            let hist = &mut eq_hist[c * EQ_BANDS..(c + 1) * EQ_BANDS];
-                                            let mut x = (s * eq_local.preamp) as f64;
-                                            for b in 0..eq_local.n {
-                                                let k = &eq_local.bands[b];
-                                                // Transposed Direct Form II
-                                                let y = k[0] * x + hist[b][0];
-                                                hist[b][0] = k[1] * x - k[3] * y + hist[b][1];
-                                                hist[b][1] = k[2] * x - k[4] * y;
-                                                x = y;
-                                            }
-                                            v = (x as f32).clamp(-1.0, 1.0);
-                                        }
-                                        *sample = v * vol;
-                                        popped_samples += 1;
-                                    } else {
-                                        *sample = 0.0;
-                                    }
-                                }
-
-                                // Update sisa buffer secara real-time agar is_eof() dan wait_for_seek_ready() akurat
-                                shared_cb.audio_buffered_hint.store(consumer.occupied_len() + pending.len(), Ordering::Relaxed);
-
-                                // Master clock: Hanya maju sesuai jumlah sample asli yang keluar.
-                                // KECUALI jika audio sudah benar-benar EOF namun video masih punya sisa durasi,
-                                // biarkan clock tetap maju agar sisa frame video di akhir tetap bisa tampil sampai habis.
-                                if popped_samples > 0 {
-                                    shared_cb.audio_frames_played.fetch_add((popped_samples / ch) as u64, Ordering::Relaxed);
-                                } else if shared_cb.audio_eof.load(Ordering::Relaxed) && shared_cb.playing.load(Ordering::Relaxed) {
-                                    shared_cb.audio_frames_played.fetch_add((data.len() / ch) as u64, Ordering::Relaxed);
-                                }
-                            },
-                            |err| eprintln!("[media_engine] audio stream error: {err}"),
-                            None,
-                        )),
-                        _ => None,
-                    };
-
-                    if let Some(Ok(stream)) = build_result {
-                        // JANGAN langsung .play() di sini. Kalau langsung jalan,
-                        // callback di atas bakal langsung mulai narik ring buffer
-                        // yang masih kosong (decode thread belom sempet ngisi
-                        // apa2), dan tetep nambah audio_frames_played walopun
-                        // yang keluar cuma silence-filler. Efeknya: clock udah
-                        // "maju" duluan sebelum ada suara asli yang kebunyi,
-                        // dan video bakal ngerasa harus ngejar dari awal --
-                        // persis gejala "video-audio kerasa ada jeda" yang
-                        // nempel terus sepanjang playback. Stream ini baru
-                        // beneran di-play() pas play()/seek() Python dipanggil,
-                        // sesudah buffer di-priming (lihat wait_for_seek_ready).
-                        let _ = stream.pause();
-                        audio_stream = Some(stream);
-                        audio_producer = Some(producer);
-                    } else {
-                        // Gagal setup audio device -> tetep jalan sebagai video-only,
-                        // jangan gagalin seluruh player gara-gara audio device bermasalah.
-                        shared.has_audio.store(false, Ordering::Relaxed);
-                    }
-                } else {
-                    shared.has_audio.store(false, Ordering::Relaxed);
-                }
+            if let Some(stream) = build_cpal_output_stream(&shared, Arc::clone(&consumer_arc), None) {
+                *shared.audio_consumer.lock().unwrap() = Some(consumer_arc);
+                audio_stream = Some(stream);
+                audio_producer = Some(producer);
             } else {
                 shared.has_audio.store(false, Ordering::Relaxed);
             }
@@ -1264,19 +2110,12 @@ impl PlayerEngine {
 
         let final_has_audio = shared.has_audio.load(Ordering::Relaxed);
 
-        // ── Spawn thread video & audio TERPISAH ──
-        // Ini kunci fix-nya: dulu satu thread ngurusin demux+decode video
-        // DAN audio bareng, gantian satu paket per iterasi. Begitu video
-        // kena beban berat (keyframe gede, atau abis seek yang butuh
-        // "ngejar" dari keyframe terdekat ke posisi target), audio ikut
-        // ke-block nungguin gantian -- ring buffer-nya gak ke-isi selama
-        // itu -> underrun/glitch. Dengan 2 thread + 2 file handle sendiri,
-        // video yang lagi berat gak akan pernah bisa mem-block audio lagi.
         let video_shared = Arc::clone(&shared);
         let video_path = file_path.to_string();
+        let hw_backend_owned = hw_backend.map(|s| s.to_string());
         let video_thread = thread::Builder::new()
             .name("media_engine-video".into())
-            .spawn(move || video_decode_loop(video_path, video_shared))
+            .spawn(move || video_decode_loop(video_path, video_shared, hw_accel, hw_backend_owned))
             .map_err(|e| PyRuntimeError::new_err(format!("Spawn thread video gagal: {}", e)))?;
 
         let audio_thread = if let Some(producer) = audio_producer {
@@ -1304,6 +2143,18 @@ impl PlayerEngine {
             has_audio: final_has_audio,
             has_video,
         })
+    }
+
+    /// True bila dekoder video saat ini berjalan menggunakan akselerasi GPU hardware.
+    #[getter]
+    fn hw_accel_active(&self) -> bool {
+        self.shared.hw_accel_active.load(Ordering::Relaxed)
+    }
+
+    /// Nama backend dekoder video yang sedang aktif (mis. `"d3d11va"`, `"dxva2"`, `"software"`).
+    #[getter]
+    fn hw_decoder_name(&self) -> String {
+        self.shared.hw_decoder_name.lock().unwrap().clone()
     }
 
     /// Mulai/lanjutkan playback.
@@ -1336,31 +2187,20 @@ impl PlayerEngine {
         }
     }
 
-    /// Jeda playback. Ini nge-freeze SEMUANYA: decode thread berhenti baca
-    /// paket baru, DAN stream audio cpal-nya beneran di-pause (bukan cuma
-    /// decode-nya doang) -- kalau ini kelewat, sisa buffer readahead (~2
-    /// detik) bakal tetep kebunyi & bikin clock (makanya seekbar) keliatan
-    /// jalan terus meski status-nya "paused".
+    /// Jeda playback.
     fn pause(&mut self) {
         self.shared.seek_resuming.store(false, Ordering::SeqCst);
         if let Some(stream) = self._audio_stream.as_ref() {
             let _ = stream.pause();
         }
-        // PENTING: pakai freeze_clock() (bukan reset_clock()) -- pause itu
-        // BUKAN diskontinuitas timeline kayak seek, buffer readahead yang
-        // udah kebentuk masih valid buat dilanjutin pas resume, jangan
-        // sampe ke-flush. Yang WAJIB tetep dilakuin cuma nge-nolin
-        // audio_frames_played bareng base -- kalau frames_played dibiarin
-        // jalan terus dari angka lama sementara base udah "menyerap" nilai
-        // lama itu juga, position() = base + frames/sr bakal DOBEL-ngitung
-        // waktu yang sama tiap siklus pause->resume -- position() jadi jauh
-        // melenceng dari pts frame manapun di queue, semua frame video
-        // keanggep "telat" dan didrop terus-terusan (video macet total),
-        // sementara audio gak kena imbasnya sama sekali karena audio
-        // callback gak pernah baca position(), dia cuma narik dari
-        // buffernya sendiri.
-        let pos = self.shared.position();
-        self.shared.freeze_clock(pos);
+        // Untuk mode audio-master (`has_audio == true`), JANGAN me-reset `audio_frames_played`:
+        // saat stream cpal di-pause, `audio_frames_played` sudah otomatis membeku di sampel
+        // terakhir yang diputar dan tetap sinkron 1:1 dengan `pushed_frames_since_reset` di
+        // `audio_decode_loop`. Hanya mode video-only (wall-clock) yang perlu re-base!
+        if !self.shared.has_audio.load(Ordering::Relaxed) {
+            let pos = self.shared.position();
+            self.shared.freeze_wall_clock(pos);
+        }
         self.shared.playing.store(false, Ordering::SeqCst);
     }
 
@@ -1411,23 +2251,19 @@ impl PlayerEngine {
             }
         }
 
+        *self.shared.seek_target.lock().unwrap() = target;
+        // Naikkan `seek_seq` TERLEBIH DAHULU agar kedua thread decode langsung berhenti
+        // mendorong frame/sampel generasi lama sebelum antrian & ring buffer kita bersihkan!
+        let new_seq = self.shared.seek_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
         self.shared.eof.store(false, Ordering::SeqCst);
         self.shared.audio_eof.store(false, Ordering::SeqCst);
-        *self.shared.seek_target.lock().unwrap() = target;
-
-        // Bersihkan antrian video & reset clock terpusat di sini (1x saja)
-        // agar thread video & audio tidak saling menimpa clock/flush satu sama lain!
         self.shared.video_q.lock().unwrap().clear();
         self.shared.reset_clock(target);
         self.shared.force_first_frame.store(true, Ordering::SeqCst);
 
-        let new_seq = self.shared.seek_seq.fetch_add(1, Ordering::SeqCst) + 1;
-
         if was_playing {
             self.shared.seek_resuming.store(true, Ordering::SeqCst);
-            // Coba tunggu sangat singkat (maks 8ms); jika keyframe dekat dan
-            // langsung siap, nyalakan audio sekarang. Jika butuh catch-up GOP
-            // panjang (VP9), langsung kembali ke Python tanpa mem-block UI!
             if self.wait_for_seek_ready_brief(target, new_seq, Duration::from_millis(8)) {
                 self.finish_seek_resume();
             }
@@ -1489,12 +2325,9 @@ impl PlayerEngine {
         if self.shared.has_audio.load(Ordering::Relaxed) {
             self.shared.rate_bits.store(r.to_bits(), Ordering::Relaxed);
         } else {
-            // Video-only (atau device audio gagal): clock-nya wall-clock,
-            // jadi re-base di posisi sekarang supaya posisi gak loncat
-            // waktu rate berubah di tengah jalan.
             let pos = self.shared.position();
             self.shared.rate_bits.store(r.to_bits(), Ordering::Relaxed);
-            self.shared.freeze_clock(pos);
+            self.shared.freeze_wall_clock(pos);
         }
     }
 
@@ -1524,7 +2357,7 @@ impl PlayerEngine {
         // ikut ke-drop paksa. Sekarang tunggu audio_eof (decode fisik
         // tuntas) DAN ring buffer playback bener2 kosong (bukan cuma
         // "hint" sesaat sebelum drain terakhir).
-        if self.has_audio {
+        if self.shared.has_audio.load(Ordering::Relaxed) {
             self.shared.audio_eof.load(Ordering::Relaxed)
                 && self.shared.audio_buffered_hint.load(Ordering::Relaxed) == 0
         } else {
@@ -1667,7 +2500,8 @@ impl PlayerEngine {
     /// Cek apakah AUDIO dan VIDEO dua2nya udah siap di posisi `target`
     /// untuk `expected_seq` tanpa nge-block sama sekali.
     fn is_seek_ready(&self, target: f64, expected_seq: u64) -> bool {
-        let a_acked = !self.has_audio
+        let has_audio = self.shared.has_audio.load(Ordering::Relaxed);
+        let a_acked = !has_audio
             || self.shared.audio_acked_seq.load(Ordering::SeqCst) >= expected_seq;
         let v_acked = !self.has_video
             || self.shared.video_acked_seq.load(Ordering::SeqCst) >= expected_seq;
@@ -1678,7 +2512,7 @@ impl PlayerEngine {
         let ch = self.shared.out_channels.load(Ordering::Relaxed).max(1) as usize;
         let audio_target = (sr * ch) / 10; // ~100ms readahead baru pada posisi target
 
-        let audio_ready = !self.has_audio
+        let audio_ready = !has_audio
             || self.shared.audio_eof.load(Ordering::Relaxed)
             || self.shared.audio_buffered_hint.load(Ordering::Relaxed) >= audio_target;
         let video_ready = !self.has_video
@@ -1719,7 +2553,55 @@ impl PlayerEngine {
         }
     }
 
+    /// Auto-recovery bila stream audio WASAPI terputus/error di tengah video panjang
+    /// (mis. glitch HDMI/Bluetooth/USB audio saat beban GPU/CPU tinggi di 60fps).
+    fn recover_audio_stream_if_needed(&mut self) {
+        if !self.shared.has_audio.load(Ordering::Relaxed)
+            || !self.shared.audio_stream_error.swap(false, Ordering::SeqCst)
+        {
+            return;
+        }
+        let current_pos = self.shared.position();
+        let prev_sr = self.shared.out_sample_rate.load(Ordering::Relaxed).max(8000) as u32;
+        let prev_ch = self.shared.out_channels.load(Ordering::Relaxed).max(1) as u16;
+        self._audio_stream = None;
+
+        let consumer_opt = self.shared.audio_consumer.lock().unwrap().clone();
+        if let Some(consumer_arc) = consumer_opt {
+            if let Some(new_stream) =
+                build_cpal_output_stream(&self.shared, consumer_arc, Some((prev_sr, prev_ch)))
+            {
+                let new_sr = self.shared.out_sample_rate.load(Ordering::Relaxed).max(8000) as u32;
+                let new_ch = self.shared.out_channels.load(Ordering::Relaxed).max(1) as u16;
+                if new_sr != prev_sr || new_ch != prev_ch {
+                    self.shared.set_clock_base_pts(current_pos);
+                    self.shared.audio_frames_played.store(0, Ordering::SeqCst);
+                }
+                if self.shared.playing.load(Ordering::Relaxed)
+                    && !self.shared.seek_resuming.load(Ordering::Relaxed)
+                {
+                    let _ = new_stream.play();
+                }
+                self._audio_stream = Some(new_stream);
+                eprintln!("[media_engine] audio stream berhasil dipulihkan otomatis @ {:.2}s", current_pos);
+                return;
+            }
+        }
+
+        // Tidak ada device audio yang bisa dibuka sama sekali -> fallback ke wall-clock
+        // supaya video tetap jalan sampai selesai tanpa freeze.
+        eprintln!(
+            "[media_engine] audio device tidak tersedia @ {:.2}s -> fallback ke wall-clock",
+            current_pos
+        );
+        self.shared.freeze_wall_clock(current_pos);
+        self.shared.has_audio.store(false, Ordering::SeqCst);
+        self.has_audio = false;
+    }
+
     fn poll_seek_resume(&mut self) {
+        self.recover_audio_stream_if_needed();
+
         if !self.shared.seek_resuming.load(Ordering::Relaxed) {
             return;
         }
@@ -1732,14 +2614,17 @@ impl PlayerEngine {
         if self.is_seek_ready(target, seq) {
             self.finish_seek_resume();
         } else {
-            // Fallback safety: jika video sangat berat tetapi audio sudah siap dan
-            // sudah ada minimal 1 frame di video_q (atau audio-only), resume saja.
-            let v_has_any = !self.has_video || !self.shared.video_q.lock().unwrap().is_empty();
-            let a_acked = !self.has_audio
+            let v_has_any = !self.has_video
+                || self.shared.eof.load(Ordering::Relaxed)
+                || !self.shared.video_q.lock().unwrap().is_empty();
+            let a_acked = !self.shared.has_audio.load(Ordering::Relaxed)
                 || self.shared.audio_acked_seq.load(Ordering::SeqCst) >= seq;
             let v_acked = !self.has_video
                 || self.shared.video_acked_seq.load(Ordering::SeqCst) >= seq;
-            if a_acked && v_acked && v_has_any {
+            let a_has_any = !self.shared.has_audio.load(Ordering::Relaxed)
+                || self.shared.audio_eof.load(Ordering::Relaxed)
+                || self.shared.audio_buffered_hint.load(Ordering::Relaxed) > 0;
+            if a_acked && v_acked && v_has_any && a_has_any {
                 self.finish_seek_resume();
             }
         }
@@ -1752,12 +2637,56 @@ impl Drop for PlayerEngine {
     }
 }
 
-/// Loop thread VIDEO: demux+decode video dari file handle-nya SENDIRI,
-/// isi video_q. Sama sekali gak nyentuh apapun soal audio -- itu urusan
-/// audio_decode_loop() yang jalan di thread lain, file handle lain.
-/// Jalan independen dari GIL Python — cuma method get_frame() yang perlu GIL,
-/// dan itu cuma buat konversi Vec<u8> -> PyArray, bukan buat decode-nya.
-fn video_decode_loop(file_path: String, shared: Arc<Shared>) {
+fn set_decoder_skip_level(pipeline: &mut VideoDecodePipeline, current: &mut u8, target: u8) {
+    // Pada HW decoder (D3D11VA/DXVA2), batasi maksimal level 1 (AVDISCARD_NONREF) tanpa
+    // mengutak-atik `skip_loop_filter` agar state referensi surface GPU tetap konsisten.
+    let effective = if pipeline.is_hw_active() && target > 1 {
+        1
+    } else {
+        target
+    };
+    if *current == effective {
+        return;
+    }
+    unsafe {
+        let ptr = pipeline.decoder.as_mut_ptr();
+        match effective {
+            0 => {
+                (*ptr).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
+                (*ptr).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
+            }
+            1 => {
+                (*ptr).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONREF;
+                (*ptr).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
+            }
+            _ => {
+                (*ptr).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONREF;
+                (*ptr).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONKEY;
+            }
+        }
+    }
+    *current = effective;
+}
+
+/// Loop thread VIDEO: demux + decode video (GPU HW Accel D3D11VA/DXVA2 atau Multi-threaded SW)
+/// + smart A/V sync frame-pacing khusus video 60fps.
+///
+/// Perbaikan kunci untuk bug "suara berhenti di beberapa menit terakhir pada video 60fps":
+/// Sebelumnya `video_decode_loop` tidak pernah membaca `shared.position()`, sehingga bila
+/// decode + `sws_scale` sedikit saja di bawah 60fps (mis. 50fps), `video_q.len()` selalu <= 1
+/// (membuat drop frame di `get_frame()` tidak pernah aktif!), video makin tertinggal menit demi
+/// menit dari audio, lalu audio mencapai EOF beberapa menit LEBIH DULU dan sisa video berputar
+/// tanpa suara di menit-menit terakhir.
+/// Sekarang frame yang terlambat (>42ms dari master clock audio) langsung di-drop SEBELUM
+/// `av_hwframe_transfer_data` (GPU->CPU) dan SEBELUM konversi warna `sws_scale` RGB24, ditambah
+/// eskalasi `AVDISCARD_NONREF` di decoder bila ketertinggalan >100ms, sehingga video & audio
+/// terkunci ketat sampai detik terakhir!
+fn video_decode_loop(
+    file_path: String,
+    shared: Arc<Shared>,
+    hw_accel: bool,
+    hw_backend: Option<String>,
+) {
     let path = Path::new(&file_path);
     let mut input_ctx = match ffmpeg_next::format::input(&path) {
         Ok(i) => i,
@@ -1771,81 +2700,71 @@ fn video_decode_loop(file_path: String, shared: Arc<Shared>) {
         Some(s) => s.index(),
         None => return,
     };
-    let mut vdecoder = {
-        let stream = input_ctx.streams().best(ffmpeg_next::media::Type::Video).unwrap();
-        match open_multithreaded_video_decoder(stream.parameters()) {
-            Ok(d) => d,
-            Err(_) => return,
+
+    let (params, vtb) = {
+        let s = input_ctx.stream(video_idx).unwrap();
+        (s.parameters(), rational_to_f64(s.time_base()))
+    };
+    // Abaikan pembacaan paket audio/subtitle dari disk pada handle file khusus video ini.
+    discard_other_streams(&mut input_ctx, video_idx);
+
+    let mut pipeline = match VideoDecodePipeline::open(params, hw_accel, hw_backend.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[media_engine] gagal buka dekoder video: {e}");
+            return;
         }
     };
-    let vwidth = vdecoder.width();
-    let vheight = vdecoder.height();
-    let vtb = {
-        let s = input_ctx.streams().best(ffmpeg_next::media::Type::Video).unwrap();
-        let tb = s.time_base();
-        if tb.denominator() > 0 { tb.numerator() as f64 / tb.denominator() as f64 } else { 0.0 }
+
+    shared
+        .hw_accel_active
+        .store(pipeline.is_hw_active(), Ordering::Relaxed);
+    *shared.hw_decoder_name.lock().unwrap() = pipeline.backend_name().to_string();
+
+    let vwidth = pipeline.width();
+    let vheight = pipeline.height();
+
+    // Kapasitas antrian adaptif sesuai resolusi agar video 4K60 tidak menelan 2.24 GB RAM
+    // dan tidak memicu thrashing page-fault VirtualAlloc OS.
+    let pixels = (vwidth as usize).saturating_mul(vheight as usize);
+    let max_video_frames: usize = if pixels >= 3840 * 2000 {
+        16
+    } else if pixels >= 1900 * 1000 {
+        30
+    } else {
+        48
     };
 
-    let mut scaler: Option<ffmpeg_next::software::scaling::Context> = None;
-    let mut vframe = ffmpeg_next::frame::Video::empty();
+    let mut scaler = FastRgbScaler::new();
+    let mut raw_frame = ffmpeg_next::frame::Video::empty();
     let mut applied_seek_seq: u64 = 0;
     let mut sent_eof = false;
     let mut video_skip_until: Option<f64> = None;
-
-    // SATU iterator paket, dipakai berulang -- BUKAN dibikin baru tiap
-    // baca satu paket (`input_ctx.packets().next()` tiap iterasi loop).
-    // Pola lama itu warisan dari kode awal yang cuma dites buat pemakaian
-    // pendek/bounded (seek_frame/read_next_frame, paling banyak ratusan
-    // panggilan). Di sini dipanggil di loop tanpa henti selama BERMENIT-
-    // MENIT, bisa ratusan ribu kali -- kemungkinan besar itu yang bikin
-    // audio thread berhenti baca prematur (bug/limitasi internal iterator
-    // yang gak pernah ketauan di skala pemakaian sebelumnya).
-    // `Option` di sini biar gampang "dilepas" (di-None-in) pas mau seek --
-    // seek() butuh &mut input_ctx eksklusif, gak bisa dipinjem bareng
-    // sama iterator yang masih hidup.
-    // [FIX] `#[allow(unused_assignments)]` -- rustc nganggep `packet_iter =
-    // None;` di bawah "gak pernah dibaca" karena langsung ditimpa lagi sama
-    // `Some(...)`, padahal assignment ke None itu SENGAJA: itu yang bikin
-    // borrow ke `input_ctx` dari iterator lama dilepas sebelum `seek()`
-    // dipanggil. Efek sampingnya (drop borrow) penting, bukan nilainya --
-    // jadi warning-nya false-positive, cukup di-silence, gak perlu direstruktur.
-    #[allow(unused_assignments)]
-    let mut packet_iter = Some(input_ctx.packets());
+    let mut consecutive_late_drops: u32 = 0;
+    let mut decoder_skip_level: u8 = 0;
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
 
-        // Generation counter: bandingin sama versi terakhir yang UDAH
-        // diterapin thread ini. Kalau beda, ada seek baru (manual ATAU
-        // auto-loop-restart) yang belom diterapin -- terapin sekarang.
         let current_seq = shared.seek_seq.load(Ordering::SeqCst);
         if current_seq != applied_seek_seq {
-            packet_iter = None; // lepas borrow dulu biar input_ctx bisa dipinjem buat seek()
             let sec = *shared.seek_target.lock().unwrap();
             let ts = av_time_base_ts(sec);
             let _ = input_ctx.seek(ts, ..ts);
-            vdecoder.flush();
+            pipeline.flush();
             shared.video_q.lock().unwrap().clear();
             shared.eof.store(false, Ordering::Relaxed);
             sent_eof = false;
             video_skip_until = Some(sec);
-            // Saat catching up dari keyframe ke titik seek (khususnya VP9 GOP panjang),
-            // matikan loop filter (deblocking) dan lewati non-ref frames agar decode
-            // catch-up jauh lebih kencang, lalu normalkan kembali begitu sampai di titik seek.
-            unsafe {
-                (*vdecoder.as_mut_ptr()).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONKEY;
-                (*vdecoder.as_mut_ptr()).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_NONREF;
-            }
-            packet_iter = Some(input_ctx.packets()); // iterator baru, mulai dari posisi abis seek
+            consecutive_late_drops = 0;
+            // Percepat catch-up GOP dari keyframe ke titik seek
+            set_decoder_skip_level(&mut pipeline, &mut decoder_skip_level, 2);
             applied_seek_seq = current_seq;
             shared.video_acked_seq.store(current_seq, Ordering::SeqCst);
         }
 
-        // Saat paused, jika masih ada `video_skip_until` (baru saja di-seek saat posisi
-        // paused / scrubbing), TETAP lanjutkan decode sampai mendapat 1 frame pada posisi
-        // seek agar preview video langsung ter-update dan tidak freeze di frame lama!
         let is_playing = shared.playing.load(Ordering::Relaxed);
         let need_paused_seek_frame = !is_playing
             && video_skip_until.is_some()
@@ -1854,46 +2773,77 @@ fn video_decode_loop(file_path: String, shared: Arc<Shared>) {
 
         if !is_playing && !need_paused_seek_frame {
             if shared.step_request.swap(false, Ordering::SeqCst) {
-                // Frame-step: ambil 1 frame berikutnya dari video_q kalau masih ada
-                // readahead, atau paksa decode satu frame video ke depan kalau video_q
-                // kosong, lalu geser clock persis ke pts frame itu.
                 if let Some(front_pts) = shared.video_q.lock().unwrap().front().map(|f| f.pts) {
                     shared.reset_clock(front_pts);
                     shared.force_first_frame.store(true, Ordering::SeqCst);
                 } else {
+                    set_decoder_skip_level(&mut pipeline, &mut decoder_skip_level, 0);
                     let mut produced = false;
                     for _ in 0..500 {
-                        if vdecoder.receive_frame(&mut vframe).is_ok() {
-                            let pts = vframe.pts().or_else(|| vframe.timestamp()).unwrap_or(0) as f64 * vtb;
-                            if let Ok(rgb) = scale_to_rgb(&vframe, &mut scaler, vdecoder.format(), vwidth, vheight) {
-                                shared.video_q.lock().unwrap().push_back(QueuedFrame { rgb, pts });
-                                shared.reset_clock(pts);
-                                shared.force_first_frame.store(true, Ordering::SeqCst);
-                                produced = true;
-                                break;
+                        if pipeline.receive_frame(&mut raw_frame) {
+                            let pts = raw_frame
+                                .pts()
+                                .or_else(|| raw_frame.timestamp())
+                                .unwrap_or(0) as f64
+                                * vtb;
+                            if let Ok(sw_ref) = pipeline.materialize_frame(&raw_frame) {
+                                if let Ok(rgb) = scaler.scale_to_vec(sw_ref, vwidth, vheight) {
+                                    shared
+                                        .video_q
+                                        .lock()
+                                        .unwrap()
+                                        .push_back(QueuedFrame { rgb, pts });
+                                    shared.reset_clock(pts);
+                                    shared.force_first_frame.store(true, Ordering::SeqCst);
+                                    produced = true;
+                                    break;
+                                }
                             }
                         }
-                        let next_packet = packet_iter.as_mut().and_then(|it| it.next());
-                        let (stream, packet) = match next_packet {
-                            Some(p) => p,
-                            None => {
+                        match read_next_stream_packet(
+                            &mut input_ctx,
+                            video_idx,
+                            &shared.stop,
+                            &shared.seek_seq,
+                            applied_seek_seq,
+                        ) {
+                            ReadPacketResult::Packet(packet) => {
+                                if pipeline.send_packet(&packet).is_ok()
+                                    && pipeline.receive_frame(&mut raw_frame)
+                                {
+                                    let pts = raw_frame
+                                        .pts()
+                                        .or_else(|| raw_frame.timestamp())
+                                        .unwrap_or(0)
+                                        as f64
+                                        * vtb;
+                                    if let Ok(sw_ref) = pipeline.materialize_frame(&raw_frame) {
+                                        if let Ok(rgb) =
+                                            scaler.scale_to_vec(sw_ref, vwidth, vheight)
+                                        {
+                                            shared
+                                                .video_q
+                                                .lock()
+                                                .unwrap()
+                                                .push_back(QueuedFrame { rgb, pts });
+                                            shared.reset_clock(pts);
+                                            shared
+                                                .force_first_frame
+                                                .store(true, Ordering::SeqCst);
+                                            produced = true;
+                                        }
+                                    }
+                                }
+                                if produced {
+                                    break;
+                                }
+                            }
+                            ReadPacketResult::Eof => {
                                 shared.eof.store(true, Ordering::Relaxed);
                                 break;
                             }
-                        };
-                        if stream.index() != video_idx {
-                            continue;
+                            ReadPacketResult::Aborted => break,
                         }
-                        if vdecoder.send_packet(&packet).is_ok() && vdecoder.receive_frame(&mut vframe).is_ok() {
-                            let pts = vframe.pts().or_else(|| vframe.timestamp()).unwrap_or(0) as f64 * vtb;
-                            if let Ok(rgb) = scale_to_rgb(&vframe, &mut scaler, vdecoder.format(), vwidth, vheight) {
-                                shared.video_q.lock().unwrap().push_back(QueuedFrame { rgb, pts });
-                                shared.reset_clock(pts);
-                                shared.force_first_frame.store(true, Ordering::SeqCst);
-                                produced = true;
-                            }
-                        }
-                        if produced { break; }
                     }
                 }
             } else {
@@ -1902,110 +2852,168 @@ fn video_decode_loop(file_path: String, shared: Arc<Shared>) {
             continue;
         }
 
-        // Backpressure: jangan decode lebih cepet dari yang dibutuhin buat
-        // nampilin. Cuma soal video_q di sini -- gak ada lagi urusan audio
-        // yang ikut nge-gate video kayak dulu.
         let q_len = shared.video_q.lock().unwrap().len();
-        if q_len >= MAX_VIDEO_FRAMES {
-            thread::sleep(Duration::from_millis(5));
+        if q_len >= max_video_frames {
+            thread::sleep(Duration::from_millis(4));
             continue;
         }
 
-        let next_packet = packet_iter.as_mut().and_then(|it| it.next());
-        let (stream, packet) = match next_packet {
-            Some(p) => p,
-            None => {
+        match read_next_stream_packet(
+            &mut input_ctx,
+            video_idx,
+            &shared.stop,
+            &shared.seek_seq,
+            applied_seek_seq,
+        ) {
+            ReadPacketResult::Aborted => continue,
+            ReadPacketResult::Eof => {
                 if !sent_eof {
-                    unsafe {
-                        (*vdecoder.as_mut_ptr()).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
-                        (*vdecoder.as_mut_ptr()).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
-                    }
-                    let _ = vdecoder.send_eof();
+                    set_decoder_skip_level(&mut pipeline, &mut decoder_skip_level, 0);
+                    let _ = pipeline.decoder.send_eof();
                     sent_eof = true;
-                    // [FIX] Sama kayak audio_decode_loop: abis send_eof(),
-                    // decoder masuk mode draining -- WAJIB terus manggil
-                    // receive_frame() buat ngeluarin sisa frame yg masih
-                    // ke-buffer internal (B-frame reorder/decode delay).
-                    // Sebelumnya ini gak dipanggil -> beberapa frame
-                    // terakhir video ilang juga (gak seketara audio krn gak
-                    // ada log-nya, tapi bug-nya sama persis).
+
                     let mut last_dropped: Option<ffmpeg_next::frame::Video> = None;
-                    while vdecoder.receive_frame(&mut vframe).is_ok() {
-                        let pts = vframe.pts().or_else(|| vframe.timestamp()).unwrap_or(0) as f64 * vtb;
+                    while pipeline.receive_frame(&mut raw_frame) {
+                        let pts = raw_frame
+                            .pts()
+                            .or_else(|| raw_frame.timestamp())
+                            .unwrap_or(0) as f64
+                            * vtb;
                         if let Some(target_sec) = video_skip_until {
-                            if pts + 0.035 < target_sec {
-                                last_dropped = Some(vframe.clone());
+                            if pts + 0.025 < target_sec {
+                                last_dropped = Some(raw_frame.clone());
                                 continue;
                             }
                             video_skip_until = None;
                         }
-                        if let Ok(rgb) = scale_to_rgb(&vframe, &mut scaler, vdecoder.format(), vwidth, vheight) {
-                            shared.video_q.lock().unwrap().push_back(QueuedFrame { rgb, pts });
+                        if let Ok(sw_ref) = pipeline.materialize_frame(&raw_frame) {
+                            if let Ok(rgb) = scaler.scale_to_vec(sw_ref, vwidth, vheight) {
+                                shared
+                                    .video_q
+                                    .lock()
+                                    .unwrap()
+                                    .push_back(QueuedFrame { rgb, pts });
+                            }
                         }
                     }
-                    // Jika seek terlalu dekat dengan EOF sehingga semua sisa frame < target_sec,
-                    // tetap tampilkan frame terakhir agar video tidak freeze kosong.
                     if video_skip_until.is_some() {
                         video_skip_until = None;
                         if let Some(df) = last_dropped {
-                            let pts = df.pts().or_else(|| df.timestamp()).unwrap_or(0) as f64 * vtb;
-                            if let Ok(rgb) = scale_to_rgb(&df, &mut scaler, vdecoder.format(), vwidth, vheight) {
-                                shared.video_q.lock().unwrap().push_back(QueuedFrame { rgb, pts });
+                            let pts =
+                                df.pts().or_else(|| df.timestamp()).unwrap_or(0) as f64 * vtb;
+                            if let Ok(sw_ref) = pipeline.materialize_frame(&df) {
+                                if let Ok(rgb) = scaler.scale_to_vec(sw_ref, vwidth, vheight) {
+                                    shared
+                                        .video_q
+                                        .lock()
+                                        .unwrap()
+                                        .push_back(QueuedFrame { rgb, pts });
+                                }
                             }
                         }
                     }
                     eprintln!(
-                        "[media_engine] video thread nyampe EOF file fisik (udah di-drain) @ posisi ~{:.2}s",
+                        "[media_engine] video thread nyampe EOF file fisik (udah di-drain, backend={}) @ posisi ~{:.2}s",
+                        pipeline.backend_name(),
                         shared.position(),
                     );
                 }
                 if shared.loop_enabled.load(Ordering::Relaxed) {
                     *shared.seek_target.lock().unwrap() = 0.0;
+                    let _ = shared.seek_seq.fetch_add(1, Ordering::SeqCst);
                     shared.video_q.lock().unwrap().clear();
                     shared.reset_clock(0.0);
-                    shared.seek_seq.fetch_add(1, Ordering::SeqCst);
                 } else {
                     shared.eof.store(true, Ordering::Relaxed);
                 }
-                thread::sleep(Duration::from_millis(20));
-                continue;
+                thread::sleep(Duration::from_millis(15));
             }
-        };
-
-        if stream.index() != video_idx {
-            continue;
-        }
-
-        if vdecoder.send_packet(&packet).is_ok() {
-            while vdecoder.receive_frame(&mut vframe).is_ok() {
-                // Jika ada seek baru di tengah decode GOP panjang, langsung batalkan!
-                if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
-                    break;
-                }
-                let pts = vframe.pts().or_else(|| vframe.timestamp()).unwrap_or(0) as f64 * vtb;
-                if let Some(target_sec) = video_skip_until {
-                    // Skip konversi RGB untuk frame keyframe lama sebelum titik seek
-                    if pts + 0.035 < target_sec {
-                        continue;
+            ReadPacketResult::Packet(packet) => {
+                if pipeline.send_packet(&packet).is_ok() {
+                    let hw_now = pipeline.is_hw_active();
+                    if shared.hw_accel_active.load(Ordering::Relaxed) != hw_now {
+                        shared.hw_accel_active.store(hw_now, Ordering::Relaxed);
+                        *shared.hw_decoder_name.lock().unwrap() =
+                            pipeline.backend_name().to_string();
                     }
-                    video_skip_until = None;
-                    unsafe {
-                        (*vdecoder.as_mut_ptr()).skip_loop_filter = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
-                        (*vdecoder.as_mut_ptr()).skip_frame = ffmpeg_next::ffi::AVDiscard::AVDISCARD_DEFAULT;
-                    }
-                }
-                if let Ok(rgb) = scale_to_rgb(&vframe, &mut scaler, vdecoder.format(), vwidth, vheight) {
-                    shared.video_q.lock().unwrap().push_back(QueuedFrame { rgb, pts });
-                    // Jika sedang paused (scrubbing saat pause), cukup 1 frame di titik seek.
-                    if !shared.playing.load(Ordering::Relaxed) {
-                        break;
+
+                    while pipeline.receive_frame(&mut raw_frame) {
+                        if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                            break;
+                        }
+
+                        let pts = raw_frame
+                            .pts()
+                            .or_else(|| raw_frame.timestamp())
+                            .unwrap_or(0) as f64
+                            * vtb;
+
+                        // 1. Jalur catch-up GOP sehabis seek: JANGAN transfer VRAM->RAM & JANGAN sws_scale!
+                        if let Some(target_sec) = video_skip_until {
+                            if pts + 0.025 < target_sec {
+                                continue;
+                            }
+                            video_skip_until = None;
+                            consecutive_late_drops = 0;
+                            set_decoder_skip_level(&mut pipeline, &mut decoder_skip_level, 0);
+                        } else if shared.playing.load(Ordering::Relaxed)
+                            && !shared.seek_resuming.load(Ordering::Relaxed)
+                        {
+                            // 2. Smart A/V Sync Frame Pacing untuk 60fps:
+                            // Bandingkan PTS frame langsung terhadap master clock audio SEBELUM
+                            // menyalin texture GPU ke RAM (`materialize_frame`) dan SEBELUM
+                            // konversi warna RGB24 (`scale_to_vec`).
+                            let now = shared.position();
+                            let lag = now - pts;
+                            if lag > LATE_FRAME_DROP_SEC {
+                                if lag > 0.250 {
+                                    set_decoder_skip_level(
+                                        &mut pipeline,
+                                        &mut decoder_skip_level,
+                                        2,
+                                    );
+                                } else if lag > 0.100 {
+                                    set_decoder_skip_level(
+                                        &mut pipeline,
+                                        &mut decoder_skip_level,
+                                        1,
+                                    );
+                                }
+                                if consecutive_late_drops < 10 {
+                                    consecutive_late_drops += 1;
+                                    continue;
+                                }
+                                consecutive_late_drops = 0;
+                            } else {
+                                consecutive_late_drops = 0;
+                                if decoder_skip_level != 0 && lag <= 0.015 {
+                                    set_decoder_skip_level(
+                                        &mut pipeline,
+                                        &mut decoder_skip_level,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Ok(sw_ref) = pipeline.materialize_frame(&raw_frame) {
+                            if let Ok(rgb) = scaler.scale_to_vec(sw_ref, vwidth, vheight) {
+                                shared
+                                    .video_q
+                                    .lock()
+                                    .unwrap()
+                                    .push_back(QueuedFrame { rgb, pts });
+                                if !shared.playing.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
-
 
 /// Helper untuk mendorong slice float hasil resample ke viz_ring & producer ringbuffer,
 /// sekaligus mengembalikan jumlah sample frame (per-channel) yang benar-benar tertulis.
@@ -2040,28 +3048,31 @@ fn push_floats_to_ring(
     let current_seq = shared.seek_seq.load(Ordering::SeqCst);
     while pushed_total < n_samples {
         if shared.stop.load(Ordering::Relaxed)
+            || !shared.has_audio.load(Ordering::Relaxed)
             || shared.seek_seq.load(Ordering::SeqCst) != current_seq
         {
             break;
         }
-        // Tunggu sampai cpal callback selesai menguras buffer lama jika audio_flush masih true
-        if shared.audio_flush.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(2));
-            continue;
-        }
         if producer.occupied_len() >= a_cap {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(4));
             continue;
         }
         let chunk = &floats[pushed_total..];
         let pushed = producer.push_slice(chunk);
+        if pushed == 0 {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         pushed_total += pushed;
-        shared.audio_buffered_hint.store(producer.occupied_len(), Ordering::Relaxed);
+        shared
+            .audio_buffered_hint
+            .store(producer.occupied_len(), Ordering::Relaxed);
     }
 
     pushed_total / ch
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_resampled_audio_frame(
     aframe: &mut ffmpeg_next::frame::Audio,
     resampler: &mut Option<ffmpeg_next::software::resampling::Context>,
@@ -2073,17 +3084,16 @@ fn push_resampled_audio_frame(
     out_channels: u16,
     expected_audio_pts: &mut Option<f64>,
     audio_skip_until: &mut Option<f64>,
+    pushed_frames_since_reset: &mut u64,
+    discontinuity_streak: &mut u32,
     atb: f64,
 ) {
-    // Gunakan pts() atau timestamp() dari frame
     let raw_ts = aframe.pts().or_else(|| aframe.timestamp());
     let frame_pts = raw_ts.map(|ts| ts as f64 * atb);
     let in_rate = (aframe.rate() as f64).max(1.0);
     let frame_dur = aframe.samples() as f64 / in_rate;
 
-    // 0. FILTER FRAME SEBELUM TARGET SEEK:
-    // Karena avformat_seek_file melompat ke keyframe sebelum target, buang frame audio
-    // yang posisinya masih sebelum titik seek agar suara tidak mendahului/terlambat dari video.
+    // 0. FILTER FRAME SEBELUM TARGET SEEK
     if let Some(target_sec) = *audio_skip_until {
         if let Some(f_pts) = frame_pts {
             if f_pts + frame_dur <= target_sec {
@@ -2095,62 +3105,63 @@ fn push_resampled_audio_frame(
         }
     }
 
-    // Inisialisasi expected_audio_pts pada frame pertama yang lolos setelah seek
+    // Inisialisasi anchor PTS pada frame pertama yang lolos setelah start/seek
     let exp_pts = match *expected_audio_pts {
         Some(p) => p,
         None => {
-            let start_p = frame_pts.unwrap_or_else(|| *shared.clock_base_pts.lock().unwrap());
-            // Kuncikan clock_base_pts persis ke PTS frame audio pertama yang benar-benar diputar!
+            let start_p = frame_pts.unwrap_or_else(|| shared.clock_base_pts());
             if start_p >= 0.0 {
-                *shared.clock_base_pts.lock().unwrap() = start_p;
+                shared.set_clock_base_pts(start_p);
             }
+            *pushed_frames_since_reset = 0;
+            *discontinuity_streak = 0;
             *expected_audio_pts = Some(start_p);
             start_p
         }
     };
 
-    // 1. DRIFT & GAP CORRECTION:
-    // Bandingkan PTS frame dengan waktu aktual yang sudah kita dorong ke ring buffer (exp_pts)
+    // 1. DRIFT & GAP CORRECTION TANPA INJEKSI SILENCE BERLEBIHAN:
+    // - Gap kecil nyata (40ms .. 350ms, mis. paket audio hilang pada rekaman VFR 60fps):
+    //   pad dengan silence singkat agar jam audio & video tetap selaras.
+    // - Lompatan PTS besar (>350ms atau <-100ms): JANGAN menyuntikkan silence 30 detik
+    //   seperti versi lama (yang membuat suara tiba-tiba bisu puluhan detik bila ada 1 paket
+    //   korup atau diskontinuitas container!). Validasi selama 3 frame berturut-turut:
+    //   jika hanya 1 paket glitch, abaikan; jika memang pergeseran timeline nyata, re-anchor
+    //   `clock_base_pts` secara mulus tanpa memutus suara!
     if let Some(f_pts) = frame_pts {
         let diff = f_pts - exp_pts;
-        // Jika audio tertinggal > 40ms dari timestamp aslinya (karena gap atau pembulatan frame),
-        // suntikkan silence supaya jam audio & video tetap terkunci rapat.
-        if diff > 0.04 {
-            const MAX_GAP_PAD_SEC: f64 = 30.0;
-            let gap_sec = diff.min(MAX_GAP_PAD_SEC);
+        if diff > 0.04 && diff <= 0.35 {
+            *discontinuity_streak = 0;
             let ch = out_channels.max(1) as usize;
-            let gap_frames = (gap_sec * out_rate as f64).round() as usize;
+            let gap_frames = (diff * out_rate as f64).round() as usize;
             let gap_samples = gap_frames * ch;
-            let silence = vec![0.0f32; 2048.min(gap_samples.max(ch))];
-            let mut pushed_total = 0;
-            let a_cap = (out_rate as usize) * ch * 2;
-            let current_seq = shared.seek_seq.load(Ordering::SeqCst);
-
-            while pushed_total < gap_samples {
-                if shared.stop.load(Ordering::Relaxed)
-                    || shared.seek_seq.load(Ordering::SeqCst) != current_seq
-                {
-                    break;
-                }
-                if shared.audio_flush.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                if producer.occupied_len() >= a_cap {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                let to_push = (gap_samples - pushed_total).min(silence.len());
-                let pushed = producer.push_slice(&silence[..to_push]);
-                pushed_total += pushed;
-                shared.audio_buffered_hint.store(producer.occupied_len(), Ordering::Relaxed);
+            if gap_samples > 0 {
+                let silence = vec![0.0f32; gap_samples];
+                let written =
+                    push_floats_to_ring(&silence, producer, shared, out_rate, out_channels);
+                *pushed_frames_since_reset += written as u64;
+                *expected_audio_pts = Some(exp_pts + written as f64 / out_rate as f64);
             }
-            *expected_audio_pts = Some(exp_pts + (pushed_total / ch) as f64 / out_rate as f64);
+        } else if diff > 0.35 || diff < -0.10 {
+            *discontinuity_streak += 1;
+            if *discontinuity_streak >= 3 {
+                // Pergeseran PTS stream nyata (terkonfirmasi 3 frame berturut-turut) -> re-anchor
+                let new_base = f_pts - (*pushed_frames_since_reset as f64 / out_rate as f64);
+                shared.set_clock_base_pts(new_base);
+                *expected_audio_pts = Some(f_pts);
+                *discontinuity_streak = 0;
+            }
+        } else {
+            *discontinuity_streak = 0;
         }
     }
 
-    // 2. SETUP RESAMPLER
-    let safe_channels = if decoder_channels > 0 { decoder_channels } else { 2 };
+    // 2. SETUP / VALIDASI RESAMPLER
+    let safe_channels = if decoder_channels > 0 {
+        decoder_channels
+    } else {
+        2
+    };
     let src_layout = if aframe.channel_layout().bits() != 0 {
         aframe.channel_layout()
     } else {
@@ -2161,11 +3172,20 @@ fn push_resampled_audio_frame(
         aframe.set_channel_layout(src_layout);
     }
 
+    if let Some(rs) = resampler.as_ref() {
+        if rs.input().rate != aframe.rate() || rs.input().format != aframe.format() {
+            *resampler = None;
+        }
+    }
+
     if resampler.is_none() {
         *resampler = match ffmpeg_next::software::resampling::Context::get(
-            aframe.format(), src_layout, aframe.rate(),
+            aframe.format(),
+            src_layout,
+            aframe.rate(),
             ffmpeg_next::util::format::Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-            out_layout, out_rate,
+            out_layout,
+            out_rate,
         ) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -2175,29 +3195,14 @@ fn push_resampled_audio_frame(
         };
     }
 
-    // 3. RESAMPLE
-    // [FIX GLITCH] Versi sebelumnya manggil `rs.flush()` di TENGAH stream
-    // tiap kali `run()` ngembaliin Some(delay) -- padahal buat konversi
-    // sample-rate (mis. 44.1k -> 48k) delay itu SELALU > 0 (itu cuma sisa
-    // normal filter polyphase swresample, bukan sample "hilang"). flush()
-    // = tanda "stream udah abis": swresample nguras ekor filter + isi nol,
-    // jadi tiap frame (~20 ms) ada diskontinuitas = bunyi "krek"/glitch,
-    // plus jumlah sample yang didorong ikut ngaco (pts audio kebawa).
-    // Akar masalah aslinya (kenapa dulu dikira ada sample hilang ~8%):
-    // `Context::run()` ngalokasi frame output SEBESAR input.samples() kalau
-    // frame-nya kosong, padahal upsampling butuh output LEBIH banyak dari
-    // input -> sisanya nyangkut di buffer internal swresample. Solusinya:
-    // alokasi sendiri frame output yang cukup gede (sisa buffer internal +
-    // input yang di-scale ke out_rate + margin). Sisa delay yang tersisa
-    // otomatis keluar di panggilan run() berikutnya, nyambung mulus tanpa
-    // flush. (swr_convert_frame ngeset nb_samples ke jumlah aktual.)
+    // 3. RESAMPLE & PUSH
     let mut do_resample_and_push = |rs: &mut ffmpeg_next::software::resampling::Context,
                                     aframe: &ffmpeg_next::frame::Audio|
      -> Result<usize, ffmpeg_next::Error> {
-        let in_rate = (rs.input().rate as u64).max(1);
-        let o_rate = rs.output().rate as u64;
+        let in_r = (rs.input().rate as u64).max(1);
+        let o_r = rs.output().rate as u64;
         let buffered = rs.delay().map(|d| d.output.max(0) as u64).unwrap_or(0);
-        let needed = buffered + (aframe.samples() as u64 * o_rate + in_rate - 1) / in_rate + 64;
+        let needed = buffered + (aframe.samples() as u64 * o_r + in_r - 1) / in_r + 64;
         let mut resampled = ffmpeg_next::frame::Audio::new(
             ffmpeg_next::util::format::Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
             needed as usize,
@@ -2210,10 +3215,10 @@ fn push_resampled_audio_frame(
         let raw = resampled.data(0);
         let mut total_frames_pushed = 0usize;
         if n_samples > 0 && raw.len() >= n_samples * 4 {
-            let floats: &[f32] = unsafe {
-                std::slice::from_raw_parts(raw.as_ptr() as *const f32, n_samples)
-            };
-            total_frames_pushed += push_floats_to_ring(floats, producer, shared, out_rate, out_channels);
+            let floats: &[f32] =
+                unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, n_samples) };
+            total_frames_pushed +=
+                push_floats_to_ring(floats, producer, shared, out_rate, out_channels);
         }
         Ok(total_frames_pushed)
     };
@@ -2228,9 +3233,14 @@ fn push_resampled_audio_frame(
                     shared.position(),
                 );
                 if let Ok(mut new_rs) = ffmpeg_next::software::resampling::Context::get(
-                    aframe.format(), src_layout, aframe.rate(),
-                    ffmpeg_next::util::format::Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-                    out_layout, out_rate,
+                    aframe.format(),
+                    src_layout,
+                    aframe.rate(),
+                    ffmpeg_next::util::format::Sample::F32(
+                        ffmpeg_next::util::format::sample::Type::Packed,
+                    ),
+                    out_layout,
+                    out_rate,
                 ) {
                     if let Ok(n) = do_resample_and_push(&mut new_rs, aframe) {
                         frames_written = n;
@@ -2241,19 +3251,32 @@ fn push_resampled_audio_frame(
         }
     }
 
-    // 4. UPDATE EXPECTED PTS BERDASARKAN JUMLAH SAMPLE AKTUAL YANG MASUK KE RING BUFFER
-    // Ini memastikan expected_audio_pts berjalan 1:1 dengan audio_frames_played di cpal!
-    if let Some(curr) = *expected_audio_pts {
-        *expected_audio_pts = Some(curr + (frames_written as f64 / out_rate as f64));
+    *pushed_frames_since_reset += frames_written as u64;
+    let pushed_sec = *pushed_frames_since_reset as f64 / out_rate.max(1) as f64;
+
+    // 4. CONTINUOUS SUB-MILLISECOND DRIFT SLEWING:
+    // Jaga agar `clock_base_pts + pushed_sec` tidak pernah melenceng perlahan dari PTS
+    // asli container selama video panjang (30-120 menit) akibat pembulatan time_base / VBR.
+    if let Some(f_pts) = frame_pts {
+        if *discontinuity_streak == 0 {
+            let true_end_pts = f_pts + frame_dur;
+            let pred_end_pts = shared.clock_base_pts() + pushed_sec;
+            let err = true_end_pts - pred_end_pts;
+            if err.abs() > 0.005 && err.abs() <= 0.10 {
+                shared.set_clock_base_pts(shared.clock_base_pts() + err * 0.05);
+            }
+        }
     }
+
+    *expected_audio_pts = Some(shared.clock_base_pts() + pushed_sec);
 }
 
-/// Loop thread AUDIO: demux+decode audio dari file handle-nya SENDIRI,
-/// resample ke format device, dorong ke ring buffer. Sama sekali gak
-/// nyentuh video_q -- itu urusan video_decode_loop(). Backpressure &
-/// seek-nya independen total dari video, jadi video yang lagi berat gak
-/// akan pernah bisa bikin thread ini (dan ring buffer-nya) ke-block.
+/// Loop thread AUDIO: demux+decode audio dari file handle-nya SENDIRI, dengan prioritas
+/// thread di atas video, `AVDISCARD_ALL` pada stream video (bebas baca payload video 60fps),
+/// penanganan penuh `EAGAIN`, dan pengurasan sisa filter `swresample` saat EOF.
 fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: AudioProducer) {
+    boost_audio_thread_priority();
+
     let path = Path::new(&file_path);
     let mut input_ctx = match ffmpeg_next::format::input(&path) {
         Ok(i) => i,
@@ -2268,59 +3291,69 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
         None => return,
     };
 
-    let atb = {
-        let s = input_ctx.streams().best(ffmpeg_next::media::Type::Audio).unwrap();
-        let tb = s.time_base();
-        if tb.denominator() > 0 { tb.numerator() as f64 / tb.denominator() as f64 } else { 0.0 }
+    let (params, atb) = {
+        let s = input_ctx.stream(audio_idx).unwrap();
+        (s.parameters(), rational_to_f64(s.time_base()))
+    };
+    // Jangan baca payload paket video 60fps pada file handle khusus audio ini!
+    discard_other_streams(&mut input_ctx, audio_idx);
+
+    let mut adecoder = match ffmpeg_next::codec::context::Context::from_parameters(params)
+        .ok()
+        .and_then(|ctx| ctx.decoder().audio().ok())
+    {
+        Some(d) => d,
+        None => return,
     };
 
-    let mut adecoder = {
-        let stream = input_ctx.streams().best(ffmpeg_next::media::Type::Audio).unwrap();
-        match ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
-            .ok()
-            .and_then(|ctx| ctx.decoder().audio().ok())
-        {
-            Some(d) => d,
-            None => return,
-        }
-    };
-
-    let out_rate = shared.out_sample_rate.load(Ordering::Relaxed) as u32;
-    let out_channels = shared.out_channels.load(Ordering::Relaxed) as u16;
-    let out_layout = ffmpeg_next::util::channel_layout::ChannelLayout::default(out_channels as i32);
-    let a_cap = (out_rate as usize) * (out_channels as usize) * 2;
+    let mut cur_out_rate = shared.out_sample_rate.load(Ordering::Relaxed).max(8000) as u32;
+    let mut cur_out_channels = shared.out_channels.load(Ordering::Relaxed).max(1) as u16;
+    let mut out_layout =
+        ffmpeg_next::util::channel_layout::ChannelLayout::default(cur_out_channels as i32);
 
     let mut expected_audio_pts: Option<f64> = None;
     let mut audio_skip_until: Option<f64> = None;
+    let mut pushed_frames_since_reset: u64 = 0;
+    let mut discontinuity_streak: u32 = 0;
     let mut resampler: Option<ffmpeg_next::software::resampling::Context> = None;
     let mut aframe = ffmpeg_next::frame::Audio::empty();
     let mut applied_seek_seq: u64 = 0;
     let mut sent_eof = false;
 
-    #[allow(unused_assignments)]
-    let mut packet_iter = Some(input_ctx.packets());
-
     loop {
-        if shared.stop.load(Ordering::Relaxed) {
+        if shared.stop.load(Ordering::Relaxed) || !shared.has_audio.load(Ordering::Relaxed) {
             break;
+        }
+
+        // Deteksi bila auto-recovery mengganti device audio ke sample rate / channel berbeda
+        let latest_rate = shared.out_sample_rate.load(Ordering::Relaxed).max(8000) as u32;
+        let latest_ch = shared.out_channels.load(Ordering::Relaxed).max(1) as u16;
+        if latest_rate != cur_out_rate || latest_ch != cur_out_channels {
+            cur_out_rate = latest_rate;
+            cur_out_channels = latest_ch;
+            out_layout = ffmpeg_next::util::channel_layout::ChannelLayout::default(
+                cur_out_channels as i32,
+            );
+            resampler = None;
+            pushed_frames_since_reset = 0;
+            expected_audio_pts = None;
+            discontinuity_streak = 0;
         }
 
         let current_seq = shared.seek_seq.load(Ordering::SeqCst);
         if current_seq != applied_seek_seq {
-            packet_iter = None;
             let sec = *shared.seek_target.lock().unwrap();
             let ts = av_time_base_ts(sec);
             let _ = input_ctx.seek(ts, ..ts);
             adecoder.flush();
-            resampler = None; // Reset resampler agar sisa sampel sebelum seek terbuang bersih
+            resampler = None;
             sent_eof = false;
             shared.audio_eof.store(false, Ordering::Relaxed);
-            // Pastikan cpal callback menguras habis ringbuffer sebelum sampel baru didorong
-            shared.audio_flush.store(true, Ordering::SeqCst);
-            shared.audio_buffered_hint.store(0, Ordering::SeqCst);
-            packet_iter = Some(input_ctx.packets());
+            shared.drain_audio_ring();
             applied_seek_seq = current_seq;
+            pushed_frames_since_reset = 0;
             expected_audio_pts = None;
+            discontinuity_streak = 0;
             audio_skip_until = Some(sec);
             shared.audio_acked_seq.store(current_seq, Ordering::SeqCst);
         }
@@ -2330,15 +3363,21 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
             continue;
         }
 
+        let a_cap = (cur_out_rate as usize) * (cur_out_channels as usize) * 2;
         if producer.occupied_len() >= a_cap {
             thread::sleep(Duration::from_millis(5));
             continue;
         }
 
-        let next_packet = packet_iter.as_mut().and_then(|it| it.next());
-        let (stream, packet) = match next_packet {
-            Some(p) => p,
-            None => {
+        match read_next_stream_packet(
+            &mut input_ctx,
+            audio_idx,
+            &shared.stop,
+            &shared.seek_seq,
+            applied_seek_seq,
+        ) {
+            ReadPacketResult::Aborted => continue,
+            ReadPacketResult::Eof => {
                 if !sent_eof {
                     let _ = adecoder.send_eof();
                     sent_eof = true;
@@ -2347,80 +3386,129 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                             break;
                         }
                         push_resampled_audio_frame(
-                            &mut aframe, &mut resampler, &mut producer, &shared,
-                            adecoder.channels() as i32, out_layout, out_rate, out_channels,
-                            &mut expected_audio_pts, &mut audio_skip_until, atb,
+                            &mut aframe,
+                            &mut resampler,
+                            &mut producer,
+                            &shared,
+                            adecoder.channels() as i32,
+                            out_layout,
+                            cur_out_rate,
+                            cur_out_channels,
+                            &mut expected_audio_pts,
+                            &mut audio_skip_until,
+                            &mut pushed_frames_since_reset,
+                            &mut discontinuity_streak,
+                            atb,
                         );
                     }
-                    eprintln!(
-                        "[media_engine] audio thread nyampe EOF file fisik (udah di-drain) @ posisi ~{:.2}s",
-                        shared.position(),
-                    );
-                    shared.audio_eof.store(true, Ordering::Relaxed);
+                    // Kuras juga sisa sampel delay filter polyphase di `swresample` agar ekor
+                    // suara di detik terakhir tidak terpotong.
+                    if shared.seek_seq.load(Ordering::SeqCst) == applied_seek_seq {
+                        if let Some(rs) = resampler.as_mut() {
+                            let buffered =
+                                rs.delay().map(|d| d.output.max(0) as usize).unwrap_or(0);
+                            if buffered > 0 {
+                                let mut flushed = ffmpeg_next::frame::Audio::new(
+                                    ffmpeg_next::util::format::Sample::F32(
+                                        ffmpeg_next::util::format::sample::Type::Packed,
+                                    ),
+                                    buffered + 64,
+                                    out_layout,
+                                );
+                                if rs.flush(&mut flushed).is_ok() {
+                                    let ch = cur_out_channels.max(1) as usize;
+                                    let n_samples = flushed.samples() * ch;
+                                    let raw = flushed.data(0);
+                                    if n_samples > 0 && raw.len() >= n_samples * 4 {
+                                        let floats: &[f32] = unsafe {
+                                            std::slice::from_raw_parts(
+                                                raw.as_ptr() as *const f32,
+                                                n_samples,
+                                            )
+                                        };
+                                        let written = push_floats_to_ring(
+                                            floats,
+                                            &mut producer,
+                                            &shared,
+                                            cur_out_rate,
+                                            cur_out_channels,
+                                        );
+                                        pushed_frames_since_reset += written as u64;
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!(
+                            "[media_engine] audio thread nyampe EOF file fisik (udah di-drain) @ posisi ~{:.2}s",
+                            shared.position(),
+                        );
+                        shared.audio_eof.store(true, Ordering::Relaxed);
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
-                continue;
             }
-        };
-
-        if stream.index() != audio_idx {
-            continue;
-        }
-
-        if let Err(e) = adecoder.send_packet(&packet) {
-            eprintln!("[media_engine] audio send_packet gagal @ ~{:.2}s: {e}", shared.position());
-            continue;
-        }
-        while adecoder.receive_frame(&mut aframe).is_ok() {
-            if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
-                break;
+            ReadPacketResult::Packet(packet) => {
+                if let Err(e) = adecoder.send_packet(&packet) {
+                    // Tangani EAGAIN: kuras antrian frame decoder dulu lalu kirim ulang paketnya!
+                    let mut drained = false;
+                    while adecoder.receive_frame(&mut aframe).is_ok() {
+                        drained = true;
+                        if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                            break;
+                        }
+                        push_resampled_audio_frame(
+                            &mut aframe,
+                            &mut resampler,
+                            &mut producer,
+                            &shared,
+                            adecoder.channels() as i32,
+                            out_layout,
+                            cur_out_rate,
+                            cur_out_channels,
+                            &mut expected_audio_pts,
+                            &mut audio_skip_until,
+                            &mut pushed_frames_since_reset,
+                            &mut discontinuity_streak,
+                            atb,
+                        );
+                    }
+                    if drained && shared.seek_seq.load(Ordering::SeqCst) == applied_seek_seq {
+                        if let Err(e2) = adecoder.send_packet(&packet) {
+                            eprintln!(
+                                "[media_engine] audio retry send_packet gagal @ ~{:.2}s: {e2}",
+                                shared.position()
+                            );
+                        }
+                    } else if !drained {
+                        eprintln!(
+                            "[media_engine] audio send_packet gagal @ ~{:.2}s: {e}",
+                            shared.position()
+                        );
+                        continue;
+                    }
+                }
+                while adecoder.receive_frame(&mut aframe).is_ok() {
+                    if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                        break;
+                    }
+                    push_resampled_audio_frame(
+                        &mut aframe,
+                        &mut resampler,
+                        &mut producer,
+                        &shared,
+                        adecoder.channels() as i32,
+                        out_layout,
+                        cur_out_rate,
+                        cur_out_channels,
+                        &mut expected_audio_pts,
+                        &mut audio_skip_until,
+                        &mut pushed_frames_since_reset,
+                        &mut discontinuity_streak,
+                        atb,
+                    );
+                }
             }
-            push_resampled_audio_frame(
-                &mut aframe, &mut resampler, &mut producer, &shared,
-                adecoder.channels() as i32, out_layout, out_rate, out_channels,
-                &mut expected_audio_pts, &mut audio_skip_until, atb,
-            );
         }
-    }
-}
-
-fn scale_to_rgb(
-    decoded: &ffmpeg_next::frame::Video,
-    scaler_slot: &mut Option<ffmpeg_next::software::scaling::Context>,
-    src_format: ffmpeg_next::util::format::Pixel,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, ffmpeg_next::Error> {
-    let scaler = match scaler_slot {
-        Some(s) => s,
-        None => {
-            let ctx = ffmpeg_next::software::scaling::Context::get(
-                src_format, width, height,
-                ffmpeg_next::util::format::Pixel::RGB24, width, height,
-                ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
-            )?;
-            scaler_slot.insert(ctx)
-        }
-    };
-
-    let mut rgb_frame = ffmpeg_next::frame::Video::new(
-        ffmpeg_next::util::format::Pixel::RGB24, width, height,
-    );
-    scaler.run(decoded, &mut rgb_frame)?;
-
-    let stride = rgb_frame.stride(0);
-    let row_width = (width as usize) * 3;
-    let total_bytes = (height as usize) * row_width;
-    let raw_data = rgb_frame.data(0);
-    if stride == row_width && raw_data.len() >= total_bytes {
-        Ok(raw_data[..total_bytes].to_vec())
-    } else {
-        let mut data = Vec::with_capacity(total_bytes);
-        for y in 0..(height as usize) {
-            let start = y * stride;
-            data.extend_from_slice(&raw_data[start..start + row_width]);
-        }
-        Ok(data)
     }
 }
 
@@ -2853,7 +3941,8 @@ fn needs_global_header(octx: &ffmpeg_next::format::context::Output) -> bool {
 /// stream/container aneh), callback gak pernah dipanggil sama sekali --
 /// caller sebaiknya fallback ke indikator "sedang berjalan" tanpa persentase.
 #[pyfunction]
-#[pyo3(signature = (input_path, output_path, video_codec=None, audio_codec=None, video_bitrate=None, audio_bitrate=None, drop_video=false, drop_audio=false, trim_start=None, trim_end=None, progress_callback=None))]
+#[pyo3(signature = (input_path, output_path, video_codec=None, audio_codec=None, video_bitrate=None, audio_bitrate=None, drop_video=false, drop_audio=false, trim_start=None, trim_end=None, progress_callback=None, hw_accel=true))]
+#[allow(clippy::too_many_arguments)]
 fn convert_media(
     py: Python<'_>,
     input_path: &str,
@@ -2867,6 +3956,7 @@ fn convert_media(
     trim_start: Option<f64>,
     trim_end: Option<f64>,
     progress_callback: Option<Py<PyAny>>,
+    hw_accel: bool,
 ) -> PyResult<()> {
     init_ffmpeg()?;
 
@@ -2928,11 +4018,22 @@ fn convert_media(
         let params = istream.parameters();
 
         if let Some(codec_name) = video_codec {
-            // Transcode: decoder sumber -> scaler ke YUV420P (format paling
-            // universal didukung encoder umum: x264/x265/mpeg4/vp9) -> encoder.
-            let decoder = ffmpeg_next::codec::context::Context::from_parameters(params)
-                .map_err(|e| PyRuntimeError::new_err(format!("Konteks dekoder video: {}", e)))?
-                .decoder().video()
+            // Transcode: decoder sumber (dengan dukungan HW Accel GPU!) -> scaler lazy ke YUV420P
+            // (menyesuaikan format frame hasil transfer NV12/P010LE/YUV420P) -> encoder multi-thread.
+            let stream_fps = {
+                let f = istream.avg_frame_rate();
+                if f.denominator() > 0 && f.numerator() > 0 {
+                    Some(f)
+                } else {
+                    let r = istream.rate();
+                    if r.denominator() > 0 && r.numerator() > 0 {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let pipeline = VideoDecodePipeline::open(params, hw_accel, None)
                 .map_err(|e| PyRuntimeError::new_err(format!("Buat dekoder video: {}", e)))?;
 
             let codec = ffmpeg_next::encoder::find_by_name(codec_name)
@@ -2941,12 +4042,29 @@ fn convert_media(
             let mut ost = octx.add_stream(codec)
                 .map_err(|e| PyRuntimeError::new_err(format!("Tambah stream video: {}", e)))?;
 
-            let fps = decoder.frame_rate().unwrap_or(ffmpeg_next::Rational(25, 1));
-            let mut enc = ffmpeg_next::codec::context::Context::new_with_codec(codec)
-                .encoder().video()
+            let fps = pipeline
+                .decoder
+                .frame_rate()
+                .or(stream_fps)
+                .unwrap_or(ffmpeg_next::Rational(25, 1));
+            let dst_w = pipeline.width();
+            let dst_h = pipeline.height();
+            let enc_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 12);
+
+            let mut enc_ctx = ffmpeg_next::codec::context::Context::new_with_codec(codec);
+            enc_ctx.set_threading(ffmpeg_next::codec::threading::Config {
+                kind: ffmpeg_next::codec::threading::Type::Frame,
+                count: enc_threads,
+            });
+            let mut enc = enc_ctx
+                .encoder()
+                .video()
                 .map_err(|e| PyRuntimeError::new_err(format!("Buat encoder video: {}", e)))?;
-            enc.set_width(decoder.width());
-            enc.set_height(decoder.height());
+            enc.set_width(dst_w);
+            enc.set_height(dst_h);
             enc.set_format(ffmpeg_next::util::format::Pixel::YUV420P);
             enc.set_time_base(fps.invert());
             enc.set_frame_rate(Some(fps));
@@ -2960,12 +4078,6 @@ fn convert_media(
                 .map_err(|e| PyRuntimeError::new_err(format!("Buka encoder video: {}", e)))?;
             ost.set_parameters(&encoder);
 
-            let scaler = ffmpeg_next::software::scaling::Context::get(
-                decoder.format(), decoder.width(), decoder.height(),
-                ffmpeg_next::util::format::Pixel::YUV420P, decoder.width(), decoder.height(),
-                ffmpeg_next::software::scaling::flag::Flags::BILINEAR,
-            ).map_err(|e| PyRuntimeError::new_err(format!("Buat scaler video: {}", e)))?;
-
             video_line = Some(VideoLine {
                 in_index: idx,
                 out_index: ost.index(),
@@ -2977,7 +4089,11 @@ fn convert_media(
                 trim_end_sec: trim_end,
                 done: false,
                 mode: TranscodeMode::Encode {
-                    decoder, encoder, scaler,
+                    pipeline,
+                    encoder,
+                    scaler: None,
+                    dst_w,
+                    dst_h,
                 },
             });
         } else {
@@ -3175,9 +4291,16 @@ fn convert_media(
 enum TranscodeMode {
     Copy,
     Encode {
-        decoder: ffmpeg_next::decoder::Video,
+        pipeline: VideoDecodePipeline,
         encoder: ffmpeg_next::encoder::Video,
-        scaler: ffmpeg_next::software::scaling::Context,
+        scaler: Option<(
+            ffmpeg_next::software::scaling::Context,
+            ffmpeg_next::util::format::Pixel,
+            u32,
+            u32,
+        )>,
+        dst_w: u32,
+        dst_h: u32,
     },
 }
 
@@ -3231,16 +4354,49 @@ impl VideoLine {
                 packet.write_interleaved(octx)
                     .map_err(|e| PyRuntimeError::new_err(format!("Tulis paket video: {}", e)))?;
             }
-            TranscodeMode::Encode { decoder, encoder, scaler } => {
-                decoder.send_packet(packet)
+            TranscodeMode::Encode {
+                pipeline,
+                encoder,
+                scaler,
+                dst_w,
+                dst_h,
+            } => {
+                pipeline
+                    .send_packet(packet)
                     .map_err(|e| PyRuntimeError::new_err(format!("Kirim paket video ke decoder: {}", e)))?;
-                let mut decoded = ffmpeg_next::frame::Video::empty();
-                while decoder.receive_frame(&mut decoded).is_ok() {
+                let mut raw_frame = ffmpeg_next::frame::Video::empty();
+                while pipeline.receive_frame(&mut raw_frame) {
+                    let pts = raw_frame.pts();
+                    let sw_ref = pipeline
+                        .materialize_frame(&raw_frame)
+                        .map_err(|e| PyRuntimeError::new_err(format!("Transfer frame HW: {}", e)))?;
+                    let s_fmt = sw_ref.format();
+                    let s_w = sw_ref.width();
+                    let s_h = sw_ref.height();
+                    let need_rebuild = match scaler {
+                        Some((_, cf, cw, ch)) => *cf != s_fmt || *cw != s_w || *ch != s_h,
+                        None => true,
+                    };
+                    if need_rebuild {
+                        let ctx = ffmpeg_next::software::scaling::Context::get(
+                            s_fmt,
+                            s_w,
+                            s_h,
+                            ffmpeg_next::util::format::Pixel::YUV420P,
+                            *dst_w,
+                            *dst_h,
+                            ffmpeg_next::software::scaling::flag::Flags::BILINEAR,
+                        )
+                        .map_err(|e| PyRuntimeError::new_err(format!("Buat scaler video: {}", e)))?;
+                        *scaler = Some((ctx, s_fmt, s_w, s_h));
+                    }
+                    let (sc, _, _, _) = scaler.as_mut().unwrap();
                     let mut scaled = ffmpeg_next::frame::Video::empty();
-                    scaler.run(&decoded, &mut scaled)
+                    sc.run(sw_ref, &mut scaled)
                         .map_err(|e| PyRuntimeError::new_err(format!("Scale frame video: {}", e)))?;
-                    scaled.set_pts(decoded.pts());
-                    encoder.send_frame(&scaled)
+                    scaled.set_pts(pts);
+                    encoder
+                        .send_frame(&scaled)
                         .map_err(|e| PyRuntimeError::new_err(format!("Kirim frame video ke encoder: {}", e)))?;
                     Self::drain_encoder(encoder, self.out_index, self.out_tb, octx)?;
                 }
@@ -3266,15 +4422,48 @@ impl VideoLine {
     }
 
     fn flush(&mut self, octx: &mut ffmpeg_next::format::context::Output) -> PyResult<()> {
-        if let TranscodeMode::Encode { decoder, encoder, scaler } = &mut self.mode {
-            let _ = decoder.send_eof();
-            let mut decoded = ffmpeg_next::frame::Video::empty();
-            while decoder.receive_frame(&mut decoded).is_ok() {
-                let mut scaled = ffmpeg_next::frame::Video::empty();
-                if scaler.run(&decoded, &mut scaled).is_ok() {
-                    scaled.set_pts(decoded.pts());
-                    let _ = encoder.send_frame(&scaled);
-                    Self::drain_encoder(encoder, self.out_index, self.out_tb, octx)?;
+        if let TranscodeMode::Encode {
+            pipeline,
+            encoder,
+            scaler,
+            dst_w,
+            dst_h,
+        } = &mut self.mode
+        {
+            let _ = pipeline.decoder.send_eof();
+            let mut raw_frame = ffmpeg_next::frame::Video::empty();
+            while pipeline.receive_frame(&mut raw_frame) {
+                let pts = raw_frame.pts();
+                let Ok(sw_ref) = pipeline.materialize_frame(&raw_frame) else {
+                    continue;
+                };
+                let s_fmt = sw_ref.format();
+                let s_w = sw_ref.width();
+                let s_h = sw_ref.height();
+                let need_rebuild = match scaler {
+                    Some((_, cf, cw, ch)) => *cf != s_fmt || *cw != s_w || *ch != s_h,
+                    None => true,
+                };
+                if need_rebuild {
+                    if let Ok(ctx) = ffmpeg_next::software::scaling::Context::get(
+                        s_fmt,
+                        s_w,
+                        s_h,
+                        ffmpeg_next::util::format::Pixel::YUV420P,
+                        *dst_w,
+                        *dst_h,
+                        ffmpeg_next::software::scaling::flag::Flags::BILINEAR,
+                    ) {
+                        *scaler = Some((ctx, s_fmt, s_w, s_h));
+                    }
+                }
+                if let Some((sc, _, _, _)) = scaler.as_mut() {
+                    let mut scaled = ffmpeg_next::frame::Video::empty();
+                    if sc.run(sw_ref, &mut scaled).is_ok() {
+                        scaled.set_pts(pts);
+                        let _ = encoder.send_frame(&scaled);
+                        Self::drain_encoder(encoder, self.out_index, self.out_tb, octx)?;
+                    }
                 }
             }
             let _ = encoder.send_eof();
@@ -3568,12 +4757,13 @@ impl AudioLine {
 /// bikin seluruh fungsi gagal -- lebih baik dapet grid yang bolong dikit
 /// drpd gagal total gara-gara 1 dari N thumbnail bermasalah.
 #[pyfunction]
-#[pyo3(signature = (file_path, count, max_width=None))]
+#[pyo3(signature = (file_path, count, max_width=None, hw_accel=true))]
 fn generate_thumbnails(
     py: Python<'_>,
     file_path: &str,
     count: usize,
     max_width: Option<u32>,
+    hw_accel: bool,
 ) -> PyResult<Vec<(Py<PyArray3<u8>>, f64)>> {
     if count == 0 {
         return Ok(Vec::new());
@@ -3583,91 +4773,97 @@ fn generate_thumbnails(
     let path = Path::new(file_path);
     let mut input_ctx = ffmpeg_next::format::input(&path)
         .map_err(|e| PyIOError::new_err(format!("Buka file: {}", e)))?;
-    let stream = input_ctx.streams().best(ffmpeg_next::media::Type::Video)
-        .ok_or_else(|| PyValueError::new_err("Tidak ada aliran video"))?;
-    let stream_idx = stream.index();
-    let time_base = rational_to_f64(stream.time_base());
-    let duration = stream.duration() as f64 * time_base;
+    let (stream_idx, time_base, stream_dur, params) = {
+        let stream = input_ctx
+            .streams()
+            .best(ffmpeg_next::media::Type::Video)
+            .ok_or_else(|| PyValueError::new_err("Tidak ada aliran video"))?;
+        (
+            stream.index(),
+            rational_to_f64(stream.time_base()),
+            stream.duration(),
+            stream.parameters(),
+        )
+    };
+    let duration = resolve_duration_secs(&input_ctx, stream_dur, time_base);
+    discard_other_streams(&mut input_ctx, stream_idx);
 
-    let mut decoder = open_multithreaded_video_decoder(stream.parameters())
+    let mut pipeline = VideoDecodePipeline::open(params, hw_accel, None)
         .map_err(|e| PyRuntimeError::new_err(format!("Buat dekoder: {}", e)))?;
-    let src_format = decoder.format();
-    let (src_w, src_h) = (decoder.width(), decoder.height());
+    let (src_w, src_h) = (pipeline.width(), pipeline.height());
 
     if duration <= 0.0 || src_w == 0 || src_h == 0 {
-        return Err(PyValueError::new_err("Durasi/dimensi video tidak valid, gak bisa generate thumbnail"));
+        return Err(PyValueError::new_err(
+            "Durasi/dimensi video tidak valid, gak bisa generate thumbnail",
+        ));
     }
 
-    // Hitung dimensi thumbnail -- jaga aspect ratio, dibulatin ke genap
-    // (banyak scaler/pixel format gak suka dimensi ganjil).
     let (dst_w, dst_h) = match max_width {
         Some(mw) if mw > 0 && mw < src_w => {
             let ratio = mw as f64 / src_w as f64;
             let h = (((src_h as f64 * ratio) as u32) & !1).max(2);
-            (mw & !1, h)
+            ((mw & !1).max(2), h)
         }
         _ => (src_w, src_h),
     };
 
-    let mut scaler = ffmpeg_next::software::scaling::Context::get(
-        src_format, src_w, src_h,
-        ffmpeg_next::util::format::Pixel::RGB24, dst_w, dst_h,
-        ffmpeg_next::software::scaling::flag::Flags::FAST_BILINEAR,
-    ).map_err(|e| PyRuntimeError::new_err(format!("Buat scaler thumbnail: {}", e)))?;
-
+    let mut scaler = FastRgbScaler::new();
     let mut results: Vec<(Py<PyArray3<u8>>, f64)> = Vec::with_capacity(count);
-    let mut decoded = ffmpeg_next::frame::Video::empty();
+    let mut raw_frame = ffmpeg_next::frame::Video::empty();
 
     for i in 0..count {
         let second = duration * (i as f64 + 0.5) / count as f64;
         let seek_ts = av_time_base_ts(second);
-        let target_ts = (second / time_base).round() as i64;
+        let target_ts = if time_base > 0.0 {
+            (second / time_base).round() as i64
+        } else {
+            0
+        };
 
         if input_ctx.seek(seek_ts, ..seek_ts).is_err() {
-            continue; // lewatin thumbnail ini, jangan gagalin semuanya
+            continue;
         }
-        decoder.flush();
+        pipeline.flush();
 
-        let mut got_frame = false;
-        let mut packet_count = 0;
-        'search: for (s, packet) in input_ctx.packets() {
-            if packet_count > 1000 { break; }
-            if s.index() != stream_idx {
-                packet_count += 1;
-                continue;
-            }
-            if decoder.send_packet(&packet).is_err() {
-                packet_count += 1;
-                continue;
-            }
-            while decoder.receive_frame(&mut decoded).is_ok() {
-                got_frame = true;
-                let ts = decoded.pts().or_else(|| decoded.timestamp()).unwrap_or(0);
-                if ts >= target_ts {
-                    break 'search;
+        let mut candidate: Option<ffmpeg_next::frame::Video> = None;
+        let mut reached = false;
+        let mut packet_count = 0usize;
+
+        while packet_count <= 1000 && !reached {
+            let mut pkt = ffmpeg_next::Packet::empty();
+            match pkt.read(&mut input_ctx) {
+                Ok(()) => {
+                    if pkt.stream() != stream_idx {
+                        continue;
+                    }
+                    packet_count += 1;
+                    if pipeline.send_packet(&pkt).is_ok() {
+                        while pipeline.receive_frame(&mut raw_frame) {
+                            let ts = raw_frame.pts().or_else(|| raw_frame.timestamp()).unwrap_or(0);
+                            candidate = Some(raw_frame.clone());
+                            if ts >= target_ts {
+                                reached = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(_) => {
+                    packet_count += 1;
                 }
             }
-            packet_count += 1;
-        }
-        if !got_frame {
-            continue;
         }
 
-        let mut rgb_frame = ffmpeg_next::frame::Video::new(
-            ffmpeg_next::util::format::Pixel::RGB24, dst_w, dst_h,
-        );
-        if scaler.run(&decoded, &mut rgb_frame).is_err() {
+        let Some(chosen) = candidate else {
             continue;
-        }
-
-        let stride = rgb_frame.stride(0);
-        let row_width = (dst_w as usize) * 3;
-        let mut data = Vec::with_capacity((dst_h as usize) * row_width);
-        let raw = rgb_frame.data(0);
-        for y in 0..(dst_h as usize) {
-            let start = y * stride;
-            data.extend_from_slice(&raw[start..start + row_width]);
-        }
+        };
+        let Ok(sw_ref) = pipeline.materialize_frame(&chosen) else {
+            continue;
+        };
+        let Ok(data) = scaler.scale_to_vec(sw_ref, dst_w, dst_h) else {
+            continue;
+        };
 
         let arr = match Array3::from_shape_vec((dst_h as usize, dst_w as usize, 3), data) {
             Ok(a) => a,
@@ -3717,6 +4913,8 @@ fn media_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VideoDecoder>()?;
     m.add_class::<PlayerEngine>()?;
     m.add_class::<SpectrumAnalyzer>()?;
+    m.add_function(wrap_pyfunction!(list_hw_accels, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_hw_accels, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_waveform, m)?)?;
     m.add_function(wrap_pyfunction!(convert_media, m)?)?;
     m.add_function(wrap_pyfunction!(generate_thumbnails, m)?)?;
