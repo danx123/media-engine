@@ -1324,6 +1324,10 @@ fn build_eq_state(gains: &[f32], preamp_db: f32, enabled: bool, fs: f64) -> EqSt
 struct QueuedFrame {
     rgb: Vec<u8>,
     pts: f64, // detik
+    // Generasi seek (`seek_seq`) saat frame ini didecode. Frame dari generasi lama
+    // (sebelum seek terbaru diterapkan thread video) dibuang di `get_frame()` /
+    // `is_seek_ready()` supaya tidak pernah ditampilkan / dianggap "siap" di posisi baru.
+    seq: u64,
 }
 
 /// State yang dishare antara thread decode dan method Python.
@@ -1396,9 +1400,59 @@ struct Shared {
     clock_base_wall: Mutex<Option<Instant>>,
     seek_resuming: AtomicBool,
     force_first_frame: AtomicBool,
+
+    // Epoch timeline AUDIO: naik setiap timeline loncat (seek, loop, frame-step).
+    // Thread audio men-seek ulang ke `audio_epoch_target` setiap epoch berubah, dan
+    // callback cpal TIDAK menghitung `audio_frames_played` bila epoch berubah di tengah
+    // callback (mencegah sampel generasi lama ikut menggeser master clock).
+    audio_epoch: AtomicU64,
+    audio_epoch_target: Mutex<f64>,
 }
 
 impl Shared {
+    /// Tambah master clock audio hanya jika epoch timeline belum berubah sejak
+    /// callback cpal ini dimulai.
+    #[inline]
+    fn count_played_frames(&self, epoch0: u64, n: u64, order: Ordering) {
+        if self.audio_epoch.load(Ordering::Acquire) == epoch0 {
+            self.audio_frames_played.fetch_add(n, order);
+        }
+    }
+
+    /// Minta thread audio seek ulang ke `pts` (dipakai frame-step saat paused agar
+    /// audio tidak lanjut dari posisi lama setelah ring buffer dikuras).
+    fn request_audio_resync(&self, pts: f64) {
+        *self.audio_epoch_target.lock().unwrap() = pts;
+        self.audio_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Satu-satunya jalur memulai seek (manual / loop). URUTAN PENTING:
+    /// bersihkan antrian + reset clock DULU, baru naikkan `seek_seq` / `audio_epoch`.
+    /// Versi sebelumnya menaikkan `seek_seq` lebih dulu, sehingga thread audio (yang
+    /// sangat cepat) sempat seek + anchor `clock_base_pts` + mendorong sampel baru,
+    /// lalu thread UI menimpa anchor itu & menguras sampel barunya -> audio jalan di
+    /// depan master clock secara permanen (A/V tidak sync setelah seek).
+    fn begin_seek(&self, target: f64) -> u64 {
+        *self.seek_target.lock().unwrap() = target;
+        *self.audio_epoch_target.lock().unwrap() = target;
+        self.eof.store(false, Ordering::SeqCst);
+        self.audio_eof.store(false, Ordering::SeqCst);
+        self.video_q.lock().unwrap().clear();
+        self.reset_clock(target);
+        self.force_first_frame.store(true, Ordering::SeqCst);
+        let new_seq = self.seek_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // Naik SETELAH seek_seq: thread audio yang melihat epoch baru pasti juga
+        // membaca seek_seq baru (untuk ack) dan target yang sudah benar.
+        self.audio_epoch.fetch_add(1, Ordering::SeqCst);
+        new_seq
+    }
+
+    /// Geser clock ke frame hasil step + sinkronkan ulang posisi audio.
+    fn step_clock_to(&self, pts: f64) {
+        self.reset_clock(pts);
+        self.request_audio_resync(pts);
+    }
+
     #[inline]
     fn clock_base_pts(&self) -> f64 {
         f64::from_bits(self.clock_base_pts_bits.load(Ordering::Relaxed))
@@ -1757,6 +1811,7 @@ fn build_cpal_output_stream(
 
     let shared_cb = Arc::clone(shared);
     let mut render_f32 = move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+        let epoch0 = shared_cb.audio_epoch.load(Ordering::Acquire);
         // Ukur latensi output DAC aktual OS agar master clock video terkunci ke momen
         // suara benar-benar keluar di speaker (bukan saat baru masuk endpoint buffer).
         let ts = info.timestamp();
@@ -1850,8 +1905,7 @@ fn build_cpal_output_stream(
                 let whole = adv.floor();
                 stretcher.adv_carry = adv - whole;
                 shared_cb
-                    .audio_frames_played
-                    .fetch_add(whole as u64, Ordering::Relaxed);
+                    .count_played_frames(epoch0, whole as u64, Ordering::Relaxed);
             } else if shared_cb.audio_eof.load(Ordering::Relaxed)
                 && shared_cb.playing.load(Ordering::Relaxed)
             {
@@ -1859,8 +1913,7 @@ fn build_cpal_output_stream(
                 let whole = adv.floor();
                 stretcher.adv_carry = adv - whole;
                 shared_cb
-                    .audio_frames_played
-                    .fetch_add(whole as u64, Ordering::Relaxed);
+                    .count_played_frames(epoch0, whole as u64, Ordering::Relaxed);
             }
             return;
         }
@@ -1902,14 +1955,12 @@ fn build_cpal_output_stream(
 
         if popped_samples > 0 {
             shared_cb
-                .audio_frames_played
-                .fetch_add((popped_samples / ch) as u64, Ordering::Relaxed);
+                .count_played_frames(epoch0, (popped_samples / ch) as u64, Ordering::Relaxed);
         } else if shared_cb.audio_eof.load(Ordering::Relaxed)
             && shared_cb.playing.load(Ordering::Relaxed)
         {
             shared_cb
-                .audio_frames_played
-                .fetch_add((data.len() / ch) as u64, Ordering::Relaxed);
+                .count_played_frames(epoch0, (data.len() / ch) as u64, Ordering::Relaxed);
         }
     };
 
@@ -2082,6 +2133,8 @@ impl PlayerEngine {
             clock_base_wall: Mutex::new(None),
             seek_resuming: AtomicBool::new(false),
             force_first_frame: AtomicBool::new(false),
+            audio_epoch: AtomicU64::new(0),
+            audio_epoch_target: Mutex::new(0.0),
         });
 
         let mut audio_stream: Option<cpal::Stream> = None;
@@ -2251,16 +2304,11 @@ impl PlayerEngine {
             }
         }
 
-        *self.shared.seek_target.lock().unwrap() = target;
-        // Naikkan `seek_seq` TERLEBIH DAHULU agar kedua thread decode langsung berhenti
-        // mendorong frame/sampel generasi lama sebelum antrian & ring buffer kita bersihkan!
-        let new_seq = self.shared.seek_seq.fetch_add(1, Ordering::SeqCst) + 1;
-
-        self.shared.eof.store(false, Ordering::SeqCst);
-        self.shared.audio_eof.store(false, Ordering::SeqCst);
-        self.shared.video_q.lock().unwrap().clear();
-        self.shared.reset_clock(target);
-        self.shared.force_first_frame.store(true, Ordering::SeqCst);
+        // Reset antrian/clock DULU baru naikkan seek_seq (lihat Shared::begin_seek).
+        // Sisa frame/sampel generasi lama yang sempat masuk sesudah ini otomatis
+        // dibuang: frame video lewat tag `seq`, sampel audio dikuras ulang oleh
+        // thread audio saat menerapkan epoch baru.
+        let new_seq = self.shared.begin_seek(target);
 
         if was_playing {
             self.shared.seek_resuming.store(true, Ordering::SeqCst);
@@ -2373,6 +2421,13 @@ impl PlayerEngine {
         self.poll_seek_resume();
         let now = self.shared.position();
         let mut q = self.shared.video_q.lock().unwrap();
+
+        // Buang frame generasi seek lama (sempat didorong thread video sebelum ia
+        // menerapkan seek terbaru) agar tidak tampil / memakan flag force_first_frame.
+        let cur_seq = self.shared.seek_seq.load(Ordering::SeqCst);
+        while q.front().map_or(false, |f| f.seq != cur_seq) {
+            q.pop_front();
+        }
 
         let is_paused = !self.shared.playing.load(Ordering::Relaxed);
         let is_resuming = self.shared.seek_resuming.load(Ordering::Relaxed);
@@ -2519,7 +2574,9 @@ impl PlayerEngine {
             || self.shared.eof.load(Ordering::Relaxed)
             || {
                 let q = self.shared.video_q.lock().unwrap();
-                q.front().map(|f| f.pts + 0.1 >= target).unwrap_or(false)
+                q.front()
+                    .map(|f| f.seq == expected_seq && f.pts + 0.1 >= target)
+                    .unwrap_or(false)
             };
         audio_ready && video_ready
     }
@@ -2616,7 +2673,13 @@ impl PlayerEngine {
         } else {
             let v_has_any = !self.has_video
                 || self.shared.eof.load(Ordering::Relaxed)
-                || !self.shared.video_q.lock().unwrap().is_empty();
+                || self
+                    .shared
+                    .video_q
+                    .lock()
+                    .unwrap()
+                    .front()
+                    .map_or(false, |f| f.seq == seq);
             let a_acked = !self.shared.has_audio.load(Ordering::Relaxed)
                 || self.shared.audio_acked_seq.load(Ordering::SeqCst) >= seq;
             let v_acked = !self.has_video
@@ -2701,9 +2764,27 @@ fn video_decode_loop(
         None => return,
     };
 
-    let (params, vtb) = {
+    let (params, vtb, vfps) = {
         let s = input_ctx.stream(video_idx).unwrap();
-        (s.parameters(), rational_to_f64(s.time_base()))
+        let fr = s.avg_frame_rate();
+        let fps = if fr.numerator() > 0 && fr.denominator() > 0 {
+            fr.numerator() as f64 / fr.denominator() as f64
+        } else {
+            let r = s.rate();
+            if r.numerator() > 0 && r.denominator() > 0 {
+                r.numerator() as f64 / r.denominator() as f64
+            } else {
+                0.0
+            }
+        };
+        (s.parameters(), rational_to_f64(s.time_base()), fps)
+    };
+    // Toleransi catch-up seek: frame yang durasinya masih "menutupi" titik seek
+    // TIDAK dibuang (frame dibuang hanya jika seluruh durasinya sebelum target).
+    let seek_skip_tol = if vfps > 1.0 {
+        (0.9 / vfps).clamp(0.004, 0.05)
+    } else {
+        0.025
     };
     // Abaikan pembacaan paket audio/subtitle dari disk pada handle file khusus video ini.
     discard_other_streams(&mut input_ctx, video_idx);
@@ -2774,7 +2855,7 @@ fn video_decode_loop(
         if !is_playing && !need_paused_seek_frame {
             if shared.step_request.swap(false, Ordering::SeqCst) {
                 if let Some(front_pts) = shared.video_q.lock().unwrap().front().map(|f| f.pts) {
-                    shared.reset_clock(front_pts);
+                    shared.step_clock_to(front_pts);
                     shared.force_first_frame.store(true, Ordering::SeqCst);
                 } else {
                     set_decoder_skip_level(&mut pipeline, &mut decoder_skip_level, 0);
@@ -2792,8 +2873,8 @@ fn video_decode_loop(
                                         .video_q
                                         .lock()
                                         .unwrap()
-                                        .push_back(QueuedFrame { rgb, pts });
-                                    shared.reset_clock(pts);
+                                        .push_back(QueuedFrame { rgb, pts, seq: applied_seek_seq });
+                                    shared.step_clock_to(pts);
                                     shared.force_first_frame.store(true, Ordering::SeqCst);
                                     produced = true;
                                     break;
@@ -2825,8 +2906,8 @@ fn video_decode_loop(
                                                 .video_q
                                                 .lock()
                                                 .unwrap()
-                                                .push_back(QueuedFrame { rgb, pts });
-                                            shared.reset_clock(pts);
+                                                .push_back(QueuedFrame { rgb, pts, seq: applied_seek_seq });
+                                            shared.step_clock_to(pts);
                                             shared
                                                 .force_first_frame
                                                 .store(true, Ordering::SeqCst);
@@ -2880,7 +2961,7 @@ fn video_decode_loop(
                             .unwrap_or(0) as f64
                             * vtb;
                         if let Some(target_sec) = video_skip_until {
-                            if pts + 0.025 < target_sec {
+                            if pts + seek_skip_tol < target_sec {
                                 last_dropped = Some(raw_frame.clone());
                                 continue;
                             }
@@ -2892,7 +2973,7 @@ fn video_decode_loop(
                                     .video_q
                                     .lock()
                                     .unwrap()
-                                    .push_back(QueuedFrame { rgb, pts });
+                                    .push_back(QueuedFrame { rgb, pts, seq: applied_seek_seq });
                             }
                         }
                     }
@@ -2907,7 +2988,7 @@ fn video_decode_loop(
                                         .video_q
                                         .lock()
                                         .unwrap()
-                                        .push_back(QueuedFrame { rgb, pts });
+                                        .push_back(QueuedFrame { rgb, pts, seq: applied_seek_seq });
                                 }
                             }
                         }
@@ -2919,10 +3000,7 @@ fn video_decode_loop(
                     );
                 }
                 if shared.loop_enabled.load(Ordering::Relaxed) {
-                    *shared.seek_target.lock().unwrap() = 0.0;
-                    let _ = shared.seek_seq.fetch_add(1, Ordering::SeqCst);
-                    shared.video_q.lock().unwrap().clear();
-                    shared.reset_clock(0.0);
+                    let _ = shared.begin_seek(0.0);
                 } else {
                     shared.eof.store(true, Ordering::Relaxed);
                 }
@@ -2950,7 +3028,7 @@ fn video_decode_loop(
 
                         // 1. Jalur catch-up GOP sehabis seek: JANGAN transfer VRAM->RAM & JANGAN sws_scale!
                         if let Some(target_sec) = video_skip_until {
-                            if pts + 0.025 < target_sec {
+                            if pts + seek_skip_tol < target_sec {
                                 continue;
                             }
                             video_skip_until = None;
@@ -3002,7 +3080,7 @@ fn video_decode_loop(
                                     .video_q
                                     .lock()
                                     .unwrap()
-                                    .push_back(QueuedFrame { rgb, pts });
+                                    .push_back(QueuedFrame { rgb, pts, seq: applied_seek_seq });
                                 if !shared.playing.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -3045,11 +3123,11 @@ fn push_floats_to_ring(
     let mut pushed_total = 0;
     let a_cap = (out_rate as usize) * ch * 2;
 
-    let current_seq = shared.seek_seq.load(Ordering::SeqCst);
+    let current_epoch = shared.audio_epoch.load(Ordering::SeqCst);
     while pushed_total < n_samples {
         if shared.stop.load(Ordering::Relaxed)
             || !shared.has_audio.load(Ordering::Relaxed)
-            || shared.seek_seq.load(Ordering::SeqCst) != current_seq
+            || shared.audio_epoch.load(Ordering::SeqCst) != current_epoch
         {
             break;
         }
@@ -3087,7 +3165,13 @@ fn push_resampled_audio_frame(
     pushed_frames_since_reset: &mut u64,
     discontinuity_streak: &mut u32,
     atb: f64,
+    epoch: u64,
 ) {
+    // Frame dari epoch timeline lama (seek baru sudah diminta) TIDAK boleh menyentuh
+    // clock bersama (anchor / slewing) maupun ring buffer.
+    if shared.audio_epoch.load(Ordering::SeqCst) != epoch {
+        return;
+    }
     let raw_ts = aframe.pts().or_else(|| aframe.timestamp());
     let frame_pts = raw_ts.map(|ts| ts as f64 * atb);
     let in_rate = (aframe.rate() as f64).max(1.0);
@@ -3254,6 +3338,11 @@ fn push_resampled_audio_frame(
     *pushed_frames_since_reset += frames_written as u64;
     let pushed_sec = *pushed_frames_since_reset as f64 / out_rate.max(1) as f64;
 
+    // Seek baru terjadi saat push (push dibatalkan) -> jangan geser clock generasi baru.
+    if shared.audio_epoch.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+
     // 4. CONTINUOUS SUB-MILLISECOND DRIFT SLEWING:
     // Jaga agar `clock_base_pts + pushed_sec` tidak pernah melenceng perlahan dari PTS
     // asli container selama video panjang (30-120 menit) akibat pembulatan time_base / VBR.
@@ -3317,7 +3406,7 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
     let mut discontinuity_streak: u32 = 0;
     let mut resampler: Option<ffmpeg_next::software::resampling::Context> = None;
     let mut aframe = ffmpeg_next::frame::Audio::empty();
-    let mut applied_seek_seq: u64 = 0;
+    let mut applied_epoch: u64 = 0;
     let mut sent_eof = false;
 
     loop {
@@ -3340,22 +3429,31 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
             discontinuity_streak = 0;
         }
 
-        let current_seq = shared.seek_seq.load(Ordering::SeqCst);
-        if current_seq != applied_seek_seq {
-            let sec = *shared.seek_target.lock().unwrap();
+        let current_epoch = shared.audio_epoch.load(Ordering::SeqCst);
+        if current_epoch != applied_epoch {
+            // seek_seq dibaca SETELAH epoch (begin_seek menaikkan seek_seq lebih dulu),
+            // jadi ack di bawah selalu cocok dengan target yang benar-benar diterapkan.
+            let seq_now = shared.seek_seq.load(Ordering::SeqCst);
+            let sec = *shared.audio_epoch_target.lock().unwrap();
             let ts = av_time_base_ts(sec);
             let _ = input_ctx.seek(ts, ..ts);
             adecoder.flush();
             resampler = None;
             sent_eof = false;
             shared.audio_eof.store(false, Ordering::Relaxed);
+            // Thread audio = satu-satunya producer ring buffer, jadi di titik ini dia
+            // yang paling berhak mereset: kuras sampel lama (termasuk yang sempat
+            // didorong di antara reset thread UI & naiknya epoch), nolkan frame counter,
+            // dan set ulang base clock ke target -- semuanya konsisten dalam satu titik.
             shared.drain_audio_ring();
-            applied_seek_seq = current_seq;
+            shared.audio_frames_played.store(0, Ordering::SeqCst);
+            shared.set_clock_base_pts(sec);
+            applied_epoch = current_epoch;
             pushed_frames_since_reset = 0;
             expected_audio_pts = None;
             discontinuity_streak = 0;
             audio_skip_until = Some(sec);
-            shared.audio_acked_seq.store(current_seq, Ordering::SeqCst);
+            shared.audio_acked_seq.fetch_max(seq_now, Ordering::SeqCst);
         }
 
         if !shared.playing.load(Ordering::Relaxed) {
@@ -3373,8 +3471,8 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
             &mut input_ctx,
             audio_idx,
             &shared.stop,
-            &shared.seek_seq,
-            applied_seek_seq,
+            &shared.audio_epoch,
+            applied_epoch,
         ) {
             ReadPacketResult::Aborted => continue,
             ReadPacketResult::Eof => {
@@ -3382,7 +3480,7 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                     let _ = adecoder.send_eof();
                     sent_eof = true;
                     while adecoder.receive_frame(&mut aframe).is_ok() {
-                        if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                        if shared.audio_epoch.load(Ordering::SeqCst) != applied_epoch {
                             break;
                         }
                         push_resampled_audio_frame(
@@ -3399,11 +3497,12 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                             &mut pushed_frames_since_reset,
                             &mut discontinuity_streak,
                             atb,
+                            applied_epoch,
                         );
                     }
                     // Kuras juga sisa sampel delay filter polyphase di `swresample` agar ekor
                     // suara di detik terakhir tidak terpotong.
-                    if shared.seek_seq.load(Ordering::SeqCst) == applied_seek_seq {
+                    if shared.audio_epoch.load(Ordering::SeqCst) == applied_epoch {
                         if let Some(rs) = resampler.as_mut() {
                             let buffered =
                                 rs.delay().map(|d| d.output.max(0) as usize).unwrap_or(0);
@@ -3453,7 +3552,7 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                     let mut drained = false;
                     while adecoder.receive_frame(&mut aframe).is_ok() {
                         drained = true;
-                        if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                        if shared.audio_epoch.load(Ordering::SeqCst) != applied_epoch {
                             break;
                         }
                         push_resampled_audio_frame(
@@ -3470,9 +3569,10 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                             &mut pushed_frames_since_reset,
                             &mut discontinuity_streak,
                             atb,
+                            applied_epoch,
                         );
                     }
-                    if drained && shared.seek_seq.load(Ordering::SeqCst) == applied_seek_seq {
+                    if drained && shared.audio_epoch.load(Ordering::SeqCst) == applied_epoch {
                         if let Err(e2) = adecoder.send_packet(&packet) {
                             eprintln!(
                                 "[media_engine] audio retry send_packet gagal @ ~{:.2}s: {e2}",
@@ -3488,7 +3588,7 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                     }
                 }
                 while adecoder.receive_frame(&mut aframe).is_ok() {
-                    if shared.seek_seq.load(Ordering::SeqCst) != applied_seek_seq {
+                    if shared.audio_epoch.load(Ordering::SeqCst) != applied_epoch {
                         break;
                     }
                     push_resampled_audio_frame(
@@ -3505,6 +3605,7 @@ fn audio_decode_loop(file_path: String, shared: Arc<Shared>, mut producer: Audio
                         &mut pushed_frames_since_reset,
                         &mut discontinuity_streak,
                         atb,
+                        applied_epoch,
                     );
                 }
             }
